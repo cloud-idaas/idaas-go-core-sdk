@@ -14,13 +14,9 @@ type AbstractRefreshedCredentialProvider struct {
 	supplier *cache.CachedResultSupplier[credential.IDaaSCredential]
 }
 
-// NewAbstractRefreshedCredentialProvider 创建 AbstractRefreshedCredentialProvider
-//
-// refreshFunc 签名带 ctx:ctx 透传到刷新链路,使凭证获取可被上层请求取消。
-//
-// 注:旧版第三参 prefetchThreshold 已删除——该字段在构造后被设但全程
-// 未被读取,属死代码。刷新时点改由 supplier 内部三时点(StaleTime/PrefetchTime/
-// ExpiresAt)推导。baseCtx(宿主取消传播)请经 WithBaseContext 注入。
+// NewAbstractRefreshedCredentialProvider 创建带自动刷新的凭证提供者。
+// refreshFunc 使用 supplier 的生命周期上下文和刷新预算；
+// 宿主上下文可经 WithBaseContext 注入。
 func NewAbstractRefreshedCredentialProvider(
 	refreshFunc func(context.Context) (*cache.RefreshResult[credential.IDaaSCredential], error),
 	staleBehavior enums.StaleValueBehavior,
@@ -51,23 +47,23 @@ func (p *AbstractRefreshedCredentialProvider) GetCredential() (credential.IDaaSC
 	return p.GetCredentialWithContext(context.Background())
 }
 
-// GetCredentialWithContext 获取凭证,带 context。
-// ctx 透传到 CachedResultSupplier → refreshFunc → 底层 HTTP 请求。
+// GetCredentialWithContext 获取凭证；ctx 只约束本次调用的等待。
+// 单次调用取消不会中断已发起的共享刷新，刷新由生命周期上下文和刷新预算约束。
 //
 // ALLOW 策略在过期/stale 分支有意返回 (cached, ErrStaleCredentialReturned),
 // 调用方需要旧值降级:err != nil 但 result != nil && result.Value != nil 时,
 // 同时返回降级凭证和错误,让调用方决定是否使用旧值;result/Value 为 nil 时仍返回 (nil, err)。
 func (p *AbstractRefreshedCredentialProvider) GetCredentialWithContext(ctx context.Context) (credential.IDaaSCredential, error) {
 	result, err := p.supplier.GetWithContext(ctx)
-	if err != nil {
-		// 降级路径:ALLOW 策略返回 (cached, ErrStaleCredentialReturned),
-		// 调用方应能拿到旧值继续使用(并感知到 staleness 信号)。
-		if result != nil {
-			return result.Value, err
-		}
+	if result == nil {
 		return nil, err
 	}
-	return result.Value, nil
+	// Core responses remain private to the cache. Preserve opaque credential
+	// implementations used by generic providers and their existing ownership.
+	if response, ok := result.Value.(*credential.IDaaSTokenResponse); ok {
+		return response.Clone(), err
+	}
+	return result.Value, err
 }
 
 // Invalidate 使缓存失效

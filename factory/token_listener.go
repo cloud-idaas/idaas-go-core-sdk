@@ -15,14 +15,16 @@ const listenerEventBufferSize = 128
 
 // eventTask 封装一次 listener 派发任务。
 type eventTask struct {
-	fn    func(TokenListener)
-	label string
+	fn         func(TokenListener)
+	label      string
+	listeners  []TokenListener
+	generation uint64
 }
 
-// Experimental: beta 阶段仅定义接口,GA 前签名与回调契约可能变化。
+// Experimental: callbacks are active in beta; signatures may change before GA.
 //
 // TokenListener 监听凭证缓存的生命周期事件。
-// GA 阶段的扩展点,beta 阶段仅定义接口。供宿主应用实现指标上报、
+// 供宿主应用实现指标上报、
 // 审计日志、告警等旁路逻辑,SDK 不在主链路同步执行这些回调。
 //
 // 调用约定(由 factory 保证):
@@ -30,6 +32,8 @@ type eventTask struct {
 // - 回调内的 panic 被 recover 并记 WARN 日志,绝不影响凭证主链路;
 // - 同一事件的多个 listener 按注册顺序串行调用;
 // - 回调参数只携带状态快照,不携带可变引用,避免 listener 修改 SDK 内部状态。
+// Reset discards queued callbacks from the old lifecycle without waiting for a
+// callback already admitted for execution. Such a callback may finish normally.
 type TokenListener interface {
 	// OnTokenRefreshed 凭证刷新成功时触发。
 	// expiresAt 为新凭证的过期时间;scope 为当前授权范围(可能为空)。
@@ -39,8 +43,8 @@ type TokenListener interface {
 	// err 为失败原因(已含 error_code);willRetry 表示 SDK 是否会重试。
 	OnTokenRefreshFailed(err error, willRetry bool)
 
-	// OnDegradationEntered 进入降级模式时触发(凭证过期且刷新连续失败,
-	// 开始返回陈旧值)。consecutiveFailures 为连续失败次数。
+	// OnDegradationEntered reports refresh failure with fallback to a still-valid
+	// token. The hard expiration deadline is never extended.
 	OnDegradationEntered(consecutiveFailures int)
 
 	// OnDegradationExited 退出降级模式时触发(刷新成功,恢复正常)。
@@ -49,9 +53,10 @@ type TokenListener interface {
 
 // AddTokenListener 注册一个 TokenListener。
 //
-// beta 阶段:仅存储 listener,不触发任何事件(GA 接入)。
 // 线程安全;可在 Initialize 之前或之后调用,listener 会在后续刷新周期生效。
 // 重复注册同一实例不会去重(调用方自行管理)。
+// A listener receives only events queued after its registration. Reset clears
+// registrations; register again for the next lifecycle.
 func (f *IDaaSCredentialProviderFactory) AddTokenListener(listener TokenListener) {
 	if listener == nil {
 		return
@@ -100,20 +105,20 @@ func (f *IDaaSCredentialProviderFactory) startEventWorker() {
 	})
 }
 
-// processEventTask 处理一个事件任务:拷贝 listener 快照后逐个调用回调。
+// processEventTask invokes the task's captured listeners while its lifecycle is current.
 func (f *IDaaSCredentialProviderFactory) processEventTask(ctx context.Context, task eventTask) {
-	f.listenersMu.RLock()
-	snapshot := make([]TokenListener, len(f.listeners))
-	copy(snapshot, f.listeners)
-	f.listenersMu.RUnlock()
-
-	for _, l := range snapshot {
+	for _, l := range task.listeners {
+		f.listenersMu.RLock()
+		current := task.generation == f.listenerGeneration
+		f.listenersMu.RUnlock()
+		if !current {
+			return
+		}
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
 					logger.Default().Warn(ctx, "token listener panic recovered",
 						"event", task.label,
-						"panic", r,
 					)
 				}
 			}()
@@ -131,16 +136,17 @@ func (f *IDaaSCredentialProviderFactory) processEventTask(ctx context.Context, t
 // channel 满时 drop-and-warn,非阻塞返回,不耗尽宿主资源。
 func (f *IDaaSCredentialProviderFactory) forEachListener(fn func(TokenListener), eventLabel string) {
 	f.listenersMu.RLock()
-	hasListeners := len(f.listeners) > 0
+	task := eventTask{fn: fn, label: eventLabel, generation: f.listenerGeneration,
+		listeners: append([]TokenListener(nil), f.listeners...)}
 	f.listenersMu.RUnlock()
 
-	if !hasListeners {
+	if len(task.listeners) == 0 {
 		return
 	}
 
 	f.startEventWorker()
 	select {
-	case f.eventQueue <- eventTask{fn: fn, label: eventLabel}:
+	case f.eventQueue <- task:
 	default:
 		// 队列满:丢弃事件并告警,不阻塞刷新主链路。
 		logger.Default().Warn(context.Background(),

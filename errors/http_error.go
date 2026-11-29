@@ -9,6 +9,10 @@ type HttpError struct {
 	StatusCode int
 	Cause      error
 
+	// RawBody is a bounded response body for explicit diagnostics. It may contain
+	// credentials and must not be logged. Error and ErrorMessage omit this field.
+	RawBody string
+
 	// requestId 服务端请求 ID,理由见 ClientError.requestId。
 	requestId string
 }
@@ -19,6 +23,12 @@ func (e *HttpError) Error() string {
 	}
 	return fmt.Sprintf("[%s] %s (HTTP %d)", e.Code, e.Message, e.StatusCode)
 }
+
+// String protects copied values from implicitly formatting explicit diagnostics.
+func (e HttpError) String() string { return e.Error() }
+
+// GoString keeps RawBody out of Go-syntax formatting for pointers and values.
+func (e HttpError) GoString() string { return e.Error() }
 
 func (e *HttpError) ErrorCode() string {
 	return e.Code

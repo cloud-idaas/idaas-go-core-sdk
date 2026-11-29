@@ -15,10 +15,7 @@ func fakeToken() string {
 	return "eyJ" + "hbGciOiJSUzI1NiJ9" + "." + "eyJzdWIiOiJ0ZXN0In0" + "." + "signature1234567890abcdef"
 }
 
-// TestParseOAuth2Error_5xxOAuthBody_DescriptionRedacted 验证 5xx 响应的
-// error_description 被拼进 ServerError.Message 前必须经 errors.RedactDescription 脱敏,
-// 与 4xx OAuth2Error.Error() 对称:否则 IdP 回显的 refresh_token / token
-// 会泄露进日志与 err.Error()。
+// Server diagnostics stay behind explicit accessors instead of entering logs.
 func TestParseOAuth2Error_5xxOAuthBody_DescriptionRedacted(t *testing.T) {
 	tok := fakeToken()
 	// error_description 含敏感参数赋值 + 完整 token,长度 < 512(不会被长度截断抹掉)。
@@ -42,8 +39,8 @@ func TestParseOAuth2Error_5xxOAuthBody_DescriptionRedacted(t *testing.T) {
 	if strings.Contains(serverErr.Message, tok) {
 		t.Errorf("token leaked into ServerError.Message: %q", serverErr.Message)
 	}
-	if !strings.Contains(serverErr.Message, "***") {
-		t.Errorf("expected redaction placeholder in Message, got: %q", serverErr.Message)
+	if serverErr.Message != "OAuth2 server error" {
+		t.Errorf("expected a fixed summary, got: %q", serverErr.Message)
 	}
 
 	// 完整原文仍可通过 Cause 链 *OAuth2Error.FullDescription() 取得(errors.As)。
@@ -57,9 +54,7 @@ func TestParseOAuth2Error_5xxOAuthBody_DescriptionRedacted(t *testing.T) {
 	}
 }
 
-// TestParseOAuth2Error_5xxOAuthBody_LongDescriptionTruncated 5xx 超长 description
-// 既脱敏又截断。
-func TestParseOAuth2Error_5xxOAuthBody_LongDescriptionTruncated(t *testing.T) {
+func TestParseOAuth2Error_5xxOAuthBody_LongDescriptionOmitted(t *testing.T) {
 	longDesc := "refresh_token=" + strings.Repeat("Z", 8192)
 	oauthBody := `{"error":"server_error","error_description":"` + longDesc + `"}`
 	resp := &domain.HttpResponse{
@@ -71,21 +66,16 @@ func TestParseOAuth2Error_5xxOAuthBody_LongDescriptionTruncated(t *testing.T) {
 	if !errors.As(err, &serverErr) {
 		t.Fatalf("expected *ServerError, got %T", err)
 	}
-	// 脱敏 + 截断后 Message 远小于 8 KiB,且含脱敏占位符。
+	// The summary remains fixed regardless of diagnostic payload size.
 	if len(serverErr.Message) > 700 {
 		t.Errorf("Message not truncated: len=%d", len(serverErr.Message))
 	}
-	if !strings.Contains(serverErr.Message, "***") {
-		t.Errorf("expected redaction placeholder in Message, got: %q", serverErr.Message)
+	if serverErr.Message != "OAuth2 server error" {
+		t.Errorf("expected a fixed summary, got: %q", serverErr.Message)
 	}
 }
 
-// TestParseOAuth2Error_NonStandardBody_Redacted 验证非标准响应体(body 非 OAuth2
-// JSON 或无 error 字段)拼入 HttpError.Message 前必须经 errors.RedactDescription
-// 脱敏,与 5xx 标准 OAuth2 路径对称。否则 IdP 在非标准错误体(网关 HTML、非标
-// JSON)中回显的 refresh_token / client_secret(opaque 非 JWT 形态)会绕过
-// jwtPattern 兜底,经 err.Error() → 异步刷新失败日志(cached_result_supplier
-// "error", err.Error())明文泄露。
+// Non-standard response bodies must not enter either error-chain summary.
 func TestParseOAuth2Error_NonStandardBody_Redacted(t *testing.T) {
 	// opaque(非 eyJ 起始)token:仅 sensitiveValuePattern 的 refresh_token= 分支
 	// 能脱敏,jwtPattern 不会命中,用以验证 RedactDescription 真正覆盖此分支。
@@ -116,8 +106,8 @@ func TestParseOAuth2Error_NonStandardBody_Redacted(t *testing.T) {
 			if strings.Contains(err.Error(), opaqueTok) {
 				t.Errorf("opaque token leaked into err.Error(): %q", err.Error())
 			}
-			if !strings.Contains(err.Error(), "***") {
-				t.Errorf("expected redaction placeholder in err.Error(), got: %q", err.Error())
+			if strings.Contains(err.Error(), "<html>") || strings.Contains(err.Error(), "refresh_token") {
+				t.Errorf("response content entered the summary: %q", err.Error())
 			}
 
 			// 非标准分支不得误判为 OAuth2Error。

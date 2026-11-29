@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"syscall"
@@ -23,7 +24,9 @@ import (
 )
 
 type DefaultHttpClient struct {
-	client *http.Client
+	client         *http.Client
+	connectTimeout time.Duration
+	readTimeout    time.Duration
 	// propagator 注入分布式 trace context(W3C TraceContext / B3)。
 	// nil 表示不注入(beta 默认,零回归);非 nil 时 ExecuteContext 在发起请求前
 	// 把 ctx 中的 trace 上下文写入请求头,使出站请求关联到宿主 trace。
@@ -36,62 +39,36 @@ const maxResponseBodySize = 4 << 20 // 4 MiB
 
 const maxRedirects = 5
 
-// secureCheckRedirect 防止重定向导致凭证外泄：跨 host 或 scheme 降级
-// （https→http 同 host）时剥离 Authorization/Cookie 头；当 307/308 保留
-// 请求体时还需丢弃 body（client_secret_post 的 secret 在请求体里），
-// 防止凭证被重放到不安全的目标。token endpoint 实际不会 3xx，此为纵深防御。
+// secureCheckRedirect permits redirects only within the initial HTTP origin.
 func secureCheckRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= maxRedirects {
 		return fmt.Errorf("stopped after %d redirects", maxRedirects)
 	}
-	if len(via) > 0 {
-		prev := via[len(via)-1]
-		// sameSecureHost: 同 host 且 scheme 未降级（https→http 视为降级）。
-		sameSecureHost := req.URL.Host == prev.URL.Host && !isSchemeDowngrade(prev.URL.Scheme, req.URL.Scheme)
-		if !sameSecureHost {
-			req.Header.Del(constants.HeaderAuthorization)
-			req.Header.Del(constants.HeaderCookie)
-			// IMDS 元数据 token 在跨 host 重定向时同样必须剥离。
-			// token endpoint 不会 3xx,但 PKCS7/OIDC deploy-env 流程先经 IMDS 取 attested document,
-			// 再向 token endpoint 发 assertion——若 IMDS host 3xx 到外部,metadata token 会泄漏。
-			req.Header.Del(constants.HeaderXAliyunEcsMetadataToken)
-			req.Header.Del(constants.HeaderXAwsEc2MetadataToken)
-			req.Header.Del(constants.HeaderXAwsEc2MetadataTokenTtlSeconds)
-			req.Header.Del(constants.HeaderMetadata)
-			req.Header.Del(constants.HeaderMetadataFlavor)
-			// 307/308 保留 method 和 body；此时剥离 body 以防止凭证
-			// （oauth2 form 中的 client_secret）被重放到不安全目标。
-			// 301/302/303 已由 net/http 将方法改为 GET 并丢弃 body。
-			if req.Method == prev.Method && isBodyBearingMethod(req.Method) {
-				req.Body = http.NoBody
-				req.ContentLength = 0
-				req.Header.Del(constants.HeaderContentType)
-				req.Header.Del("Content-Length")
-				// GetBody 用于重定向时重新读取请求体；跨 host/降级时一并清空，
-				// 避免下游 Transport 试图再次构造 body。
-				req.GetBody = nil
-			}
-		}
+	if req.URL.User != nil {
+		return stderrors.New("redirect URL userinfo is not allowed")
+	}
+	if len(via) > 0 && !sameHTTPOrigin(via[0].URL, req.URL) {
+		return stderrors.New("redirect to a different origin is not allowed")
 	}
 	return nil
 }
 
-// isSchemeDowngrade 判断重定向前后 scheme 是否构成安全降级。
-// 唯一需要警惕的降级：prev https → new http（同 host 下 TLS 被剥离）。
-// http→https 是升级，http→http / https→https 无变化，均非降级。
-func isSchemeDowngrade(prevScheme, newScheme string) bool {
-	return strings.EqualFold(prevScheme, "https") && strings.EqualFold(newScheme, "http")
-}
-
-// isBodyBearingMethod 判断 HTTP method 是否通常携带请求体。
-// 仅 POST/PUT/PATCH 在 307/308 重定向时需要额外剥离 body。
-func isBodyBearingMethod(method string) bool {
-	switch method {
-	case http.MethodPost, http.MethodPut, http.MethodPatch:
-		return true
-	default:
+func sameHTTPOrigin(a, b *url.URL) bool {
+	if !strings.EqualFold(a.Scheme, b.Scheme) ||
+		(!strings.EqualFold(a.Scheme, "http") && !strings.EqualFold(a.Scheme, "https")) {
 		return false
 	}
+	return strings.EqualFold(a.Hostname(), b.Hostname()) && effectiveHTTPPort(a) == effectiveHTTPPort(b)
+}
+
+func effectiveHTTPPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
 }
 
 // NewDefaultHttpClient 创建 DefaultHttpClient（使用默认超时、启用证书校验）。
@@ -118,8 +95,8 @@ func NewDefaultHttpClientWithOptions(connectTimeoutMs, readTimeoutMs int, insecu
 			Timeout:   connectTimeout,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: readTimeout,
+		TLSHandshakeTimeout:   connectTimeout,
+		ResponseHeaderTimeout: 0,
 		ExpectContinueTimeout: 1 * time.Second,
 		IdleConnTimeout:       90 * time.Second,
 		MaxIdleConns:          100,
@@ -132,8 +109,9 @@ func NewDefaultHttpClientWithOptions(connectTimeoutMs, readTimeoutMs int, insecu
 		},
 	}
 	return &DefaultHttpClient{
+		connectTimeout: connectTimeout, readTimeout: readTimeout,
 		client: &http.Client{
-			Timeout:       readTimeout,
+			Timeout:       0,
 			Transport:     transport,
 			CheckRedirect: secureCheckRedirect,
 		},
@@ -164,6 +142,29 @@ func (c *DefaultHttpClient) Execute(request *domain.HttpRequest) (*domain.HttpRe
 
 // ExecuteContext 执行带 context 的 HTTP 请求，ctx 取消/deadline 能中断进行中的网络 IO。
 func (c *DefaultHttpClient) ExecuteContext(ctx context.Context, request *domain.HttpRequest) (*domain.HttpResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	callerCtx := ctx
+	if request == nil {
+		return nil, newHTTPFailure(constants.InvalidParameter, "HTTP request is nil", 0, nil)
+	}
+	connect, read := c.connectTimeout, c.readTimeout
+	if connect <= 0 {
+		connect = time.Duration(constants.DefaultConnectTimeoutMs) * time.Millisecond
+	}
+	if read <= 0 {
+		read = time.Duration(constants.DefaultReadTimeoutMs) * time.Millisecond
+	}
+	budgetCtx, cancel := context.WithTimeout(ctx, connect+2*read)
+	defer cancel()
+	phase := newRequestPhases(cancel, connect, read)
+	defer phase.close()
+	ctx = httptrace.WithClientTrace(budgetCtx, &httptrace.ClientTrace{
+		GetConn:      func(string) { phase.beginConnect() },
+		GotConn:      func(httptrace.GotConnInfo) { phase.advance(1, read) },
+		WroteRequest: func(httptrace.WroteRequestInfo) { phase.advance(2, read) },
+	})
 	var req *http.Request
 	var err error
 
@@ -171,7 +172,7 @@ func (c *DefaultHttpClient) ExecuteContext(ctx context.Context, request *domain.
 	if len(request.QueryParams) > 0 {
 		u, err := url.Parse(request.URL)
 		if err != nil {
-			return nil, errors.NewHttpError(constants.InvalidURL, "Failed to parse request URL: "+err.Error(), 0, err)
+			return nil, newHTTPFailure(constants.InvalidURL, "Failed to parse request URL", 0, err)
 		}
 		q := u.Query()
 		for k, v := range request.QueryParams {
@@ -196,7 +197,7 @@ func (c *DefaultHttpClient) ExecuteContext(ctx context.Context, request *domain.
 		case enums.ContentTypeJson:
 			jsonData, err := json.Marshal(request.Body)
 			if err != nil {
-				return nil, errors.NewEncodingError(constants.EncodeFailed, "Failed to marshal JSON body", err)
+				return nil, errors.NewEncodingError(constants.EncodeFailed, "Failed to marshal JSON body", protectHTTPFailure(err))
 			}
 			bodyReader = bytes.NewBuffer(jsonData)
 		default:
@@ -208,14 +209,20 @@ func (c *DefaultHttpClient) ExecuteContext(ctx context.Context, request *domain.
 
 	req, err = http.NewRequestWithContext(ctx, string(request.Method), fullURL, bodyReader)
 	if err != nil {
-		return nil, errors.NewHttpError(constants.ClientError, "Failed to create HTTP request", 0, err)
+		return nil, newHTTPFailure(constants.ClientError, "Failed to create HTTP request", 0, err)
 	}
 
-	// 先注入 SDK User-Agent，再应用调用方 Headers，使调用方可显式覆盖 UA。
-	req.Header.Set(constants.HeaderUserAgent, BuildUserAgent())
-
+	// Apply explicit headers before constructing the default User-Agent. This
+	// avoids collecting hostname metadata when a configured/explicit UA omits it.
+	explicitUA := false
 	for k, v := range request.Headers {
 		req.Header.Set(k, v)
+		if strings.EqualFold(k, constants.HeaderUserAgent) {
+			explicitUA = true
+		}
+	}
+	if !explicitUA {
+		req.Header.Set(constants.HeaderUserAgent, BuildUserAgent())
 	}
 
 	if request.ContentType != "" {
@@ -233,11 +240,14 @@ func (c *DefaultHttpClient) ExecuteContext(ctx context.Context, request *domain.
 	// 写入请求头,使出站请求关联到宿主 trace。beta 默认不注入(propagator==nil)。
 	// 放在所有 header 设置之后、Do 之前,确保 propagator 看到最终请求头。
 	if c.propagator != nil {
-		c.propagator.Inject(ctx, req.Header)
+		c.propagator.Inject(callerCtx, req.Header)
 	}
 
 	resp, err := c.client.Do(req)
 	if err != nil {
+		if code := phase.timeoutCode(); code != "" {
+			return nil, newHTTPFailure(code, "HTTP phase deadline exceeded", 0, context.DeadlineExceeded)
+		}
 		return nil, classifyHttpError(err)
 	}
 	defer resp.Body.Close()
@@ -245,10 +255,13 @@ func (c *DefaultHttpClient) ExecuteContext(ctx context.Context, request *domain.
 	// LimitReader 封顶防超大响应拖垮内存；多读 1 字节判断是否被截断，超限直接返回错误不返回部分体。
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodySize+1))
 	if err != nil {
+		if code := phase.timeoutCode(); code != "" {
+			return nil, newHTTPFailure(code, "HTTP phase deadline exceeded", resp.StatusCode, context.DeadlineExceeded)
+		}
 		return nil, classifyReadBodyError(err, resp.StatusCode)
 	}
 	if int64(len(body)) > maxResponseBodySize {
-		return nil, errors.NewHttpError(
+		return nil, newHTTPFailure(
 			constants.ResponseTooLarge,
 			fmt.Sprintf("response body exceeds %d-byte limit (got %d bytes)", maxResponseBodySize, len(body)),
 			resp.StatusCode,
@@ -298,10 +311,10 @@ func (c *DefaultHttpClient) CloseIdleConnections() {
 // Go 1.18 约束：tls.CertificateVerificationError (1.20) 不可用，退回 x509 错误类型断言。
 func classifyHttpError(err error) error {
 	if stderrors.Is(err, context.Canceled) {
-		return errors.NewHttpError(constants.ClientError, "request cancelled by context", 0, err)
+		return newHTTPFailure(constants.ClientError, "request cancelled by context", 0, err)
 	}
 	if stderrors.Is(err, context.DeadlineExceeded) {
-		return errors.NewHttpError(constants.ConnectTimeOut, "request deadline exceeded", 0, err)
+		return newHTTPFailure(constants.ConnectTimeOut, "request deadline exceeded", 0, err)
 	}
 
 	// x509 三个错误类型 Error() 用值接收器，实际返回值类型，stderrors.As 目标也须用值类型。
@@ -309,14 +322,14 @@ func classifyHttpError(err error) error {
 	var certInvalidErr x509.CertificateInvalidError
 	var hostnameErr x509.HostnameError
 	if stderrors.As(err, &unknownAuthErr) || stderrors.As(err, &certInvalidErr) || stderrors.As(err, &hostnameErr) {
-		return errors.NewHttpError(constants.TlsHandshakeFailed, "TLS certificate verification failed: "+err.Error(), 0, err)
+		return newHTTPFailure(constants.TlsHandshakeFailed, "TLS certificate verification failed", 0, err)
 	}
 
 	// tls.RecordHeaderError：目标端点返回了非 TLS 数据（如 HTTPS 端口实际服务 HTTP），
 	// 导致 TLS 握手在读取 record header 阶段失败。归为 TlsHandshakeFailed 而非兜底 ClientError。
 	var recordHeaderErr tls.RecordHeaderError
 	if stderrors.As(err, &recordHeaderErr) {
-		return errors.NewHttpError(constants.TlsHandshakeFailed, "TLS handshake failed: "+err.Error(), 0, err)
+		return newHTTPFailure(constants.TlsHandshakeFailed, "TLS handshake failed", 0, err)
 	}
 
 	var opErr *net.OpError
@@ -324,47 +337,49 @@ func classifyHttpError(err error) error {
 		if opErr.Op == "dial" {
 			var dnsErr *net.DNSError
 			if stderrors.As(err, &dnsErr) {
-				return errors.NewHttpError(constants.DnsLookupFailed, "DNS resolution failed: "+err.Error(), 0, err)
+				return newHTTPFailure(constants.DnsLookupFailed, "DNS resolution failed", 0, err)
 			}
-			if isConnectionReset(opErr.Err) {
-				return errors.NewHttpError(constants.ConnectionReset, "connection reset by peer", 0, err)
-			}
+		}
+		// Transport.Do can encounter RST while reading response headers or
+		// writing a request, before the response-body classifier is reached.
+		if isConnectionReset(opErr.Err) {
+			return newHTTPFailure(constants.ConnectionReset, "connection reset by peer", 0, err)
 		}
 		var netErr net.Error
 		if stderrors.As(err, &netErr) && netErr.Timeout() {
-			return errors.NewHttpError(constants.ConnectTimeOut, "connection timed out", 0, err)
+			return newHTTPFailure(constants.ConnectTimeOut, "connection timed out", 0, err)
 		}
 	}
 
 	var netErr net.Error
 	if stderrors.As(err, &netErr) && netErr.Timeout() {
-		return errors.NewHttpError(constants.ConnectTimeOut, "network operation timed out", 0, err)
+		return newHTTPFailure(constants.ConnectTimeOut, "network operation timed out", 0, err)
 	}
 
-	return errors.NewHttpError(constants.ClientError, "HTTP request failed: "+err.Error(), 0, err)
+	return newHTTPFailure(constants.ClientError, "HTTP request failed", 0, err)
 }
 
 // classifyReadBodyError 对 io.ReadAll 返回的错误做精确分类。
 // context.Canceled 是调用方主动取消，映射为 ClientError 而非 ReadTimeOut，避免误导重试。
 func classifyReadBodyError(err error, statusCode int) error {
 	if stderrors.Is(err, context.Canceled) {
-		return errors.NewHttpError(constants.ClientError, "read cancelled by context", statusCode, err)
+		return newHTTPFailure(constants.ClientError, "read cancelled by context", statusCode, err)
 	}
 	if stderrors.Is(err, context.DeadlineExceeded) {
-		return errors.NewHttpError(constants.ReadTimeOut, "read deadline exceeded", statusCode, err)
+		return newHTTPFailure(constants.ReadTimeOut, "read deadline exceeded", statusCode, err)
 	}
 	if stderrors.Is(err, io.ErrUnexpectedEOF) || stderrors.Is(err, io.EOF) {
-		return errors.NewHttpError(constants.ResponseTruncated, "response body truncated: "+err.Error(), statusCode, err)
+		return newHTTPFailure(constants.ResponseTruncated, "response body truncated", statusCode, err)
 	}
 	if isConnectionReset(err) {
-		return errors.NewHttpError(constants.ConnectionReset, "connection reset while reading response", statusCode, err)
+		return newHTTPFailure(constants.ConnectionReset, "connection reset while reading response", statusCode, err)
 	}
 	var netErr net.Error
 	if stderrors.As(err, &netErr) && netErr.Timeout() {
-		return errors.NewHttpError(constants.ReadTimeOut, "read timed out", statusCode, err)
+		return newHTTPFailure(constants.ReadTimeOut, "read timed out", statusCode, err)
 	}
 	// 兜底归为 ClientError，避免未知读错误被误标为超时导致误导重试。
-	return errors.NewHttpError(constants.ClientError, "failed to read response body: "+err.Error(), statusCode, err)
+	return newHTTPFailure(constants.ClientError, "failed to read response body", statusCode, err)
 }
 
 // isConnectionReset 精确匹配 ECONNRESET/EPIPE 而非任意 syscall.Errno。

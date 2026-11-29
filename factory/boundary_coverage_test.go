@@ -11,6 +11,7 @@ import (
 // TestBoundaryInitialize_NilConfig 验证 Initialize 传入 nil config 时返回非 nil error
 func TestBoundaryInitialize_NilConfig(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	f := GetInstance()
@@ -23,6 +24,7 @@ func TestBoundaryInitialize_NilConfig(t *testing.T) {
 // TestBoundaryInitialize_ValidateFails 验证配置缺少 ClientId 时 Validate 失败返回错误
 func TestBoundaryInitialize_ValidateFails(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	// Construct a config missing ClientId
@@ -39,6 +41,7 @@ func TestBoundaryInitialize_ValidateFails(t *testing.T) {
 // TestBoundaryInitialize_UnsafeIgnoreSSLCert 验证 UnsafeIgnoreSSLCert=true 时不 panic 且初始化成功
 func TestBoundaryInitialize_UnsafeIgnoreSSLCert(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	os.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "test_secret")
@@ -64,6 +67,7 @@ func TestBoundaryInitialize_UnsafeIgnoreSSLCert(t *testing.T) {
 // TestBoundaryInitialize_AllowInsecureEndpoint 验证 AllowInsecureEndpoint=true 时不 panic 且初始化成功
 func TestBoundaryInitialize_AllowInsecureEndpoint(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	os.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "test_secret")
@@ -118,6 +122,7 @@ func TestBoundaryGetMethods_ConfigNil(t *testing.T) {
 // TestBoundaryInit_MultiPathFail_EnvFallback 验证多路径全失败时通过环境变量回退加载
 func TestBoundaryInit_MultiPathFail_EnvFallback(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	os.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "test_secret")
@@ -130,6 +135,7 @@ func TestBoundaryInit_MultiPathFail_EnvFallback(t *testing.T) {
 		"clientId": "env_fallback_cid",
 		"idaasInstanceId": "env_fallback_iid",
 		"issuer": "https://env-fallback.example.com/oauth2",
+		"scope": "api://test.example.com|read",
 		"tokenEndpoint": "https://env-fallback.example.com/oauth2/token",
 		"scope": "api://env-fallback.example.com|read",
 		"authnConfiguration": {

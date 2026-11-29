@@ -78,7 +78,7 @@ func TestTokenListener(t *testing.T) {
 
 	// 注册 listener
 	listener := &testTokenListener{}
-	factory.GetInstance().AddTokenListener(listener)
+	factory.GetInstance().AddTokenListener(listener) //nolint:staticcheck // Listener registration is only exposed on the factory instance.
 
 	// 初始化
 	if err := factory.InitWithConfig(cfg); err != nil {
@@ -94,7 +94,7 @@ func TestTokenListener(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetCredential 失败: %v", err)
 	}
-	assertCredential(t, cred, "cloud_account_resource:manage_all")
+	assertCredential(t, cred, cfg.Scope)
 
 	// 等待异步回调（最多 2 秒）
 	deadline := time.Now().Add(2 * time.Second)

@@ -4,12 +4,13 @@
 //
 // 用法：
 //
+//	cd samples
 //	export IDAAS_CLIENT_SECRET='your_client_secret'
 //	export IDAAS_SUBJECT_TOKEN='the_token_to_exchange'
-//	go run ./samples/token-exchange -config /path/to/client_secret_post.json
+//	go run ./token-exchange -config /path/to/client_secret_post.json
 //
-// 配置必须包含 client_secret 类认证（authnMethod=client_secret_post/basic），
-// SDK 才能从 ClientSecretEnvVarName 指定的环境变量读到 client_secret。
+// 示例使用 client_secret_post；交换也支持 JWT、PCA、PKCS7 和 OIDC 客户端认证。
+// 认证材料在每次交换时读取。独立交换可通过 NewTokenExchangeProvider 和请求级 Authentication 配置。
 package main
 
 import (
@@ -26,9 +27,7 @@ func main() {
 	configPath := flag.String("config", "", "path to IDaaS client config file; empty means use default priority")
 	flag.Parse()
 
-	// 1. 初始化工厂（包级函数，内部加载配置 + 幂等 + 预热；
-	// token-exchange 仅支持 client_secret_* 认证方式，factory 会在创建
-	// exchange provider 时从 env var 读取 client_secret）
+	// 1. 初始化机器凭证工厂（加载配置、幂等初始化和首次预热）。
 	if err := factory.Init(*configPath); err != nil {
 		log.Fatalf("Failed to initialize factory: %v", err)
 	}
@@ -39,7 +38,7 @@ func main() {
 		log.Fatal("IDAAS_SUBJECT_TOKEN env var is required")
 	}
 
-	// 3. 获取 token exchange provider（factory 内部已读取 client_secret）
+	// 3. 获取 token exchange provider；认证材料在每次交换时读取。
 	tokenExchangeProvider, err := factory.GetIDaaSTokenExchangeCredentialProvider()
 	if err != nil {
 		log.Fatalf("Failed to create token exchange provider: %v", err)

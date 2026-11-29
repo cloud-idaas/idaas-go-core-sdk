@@ -1,71 +1,57 @@
-# Contributing to IDaaS Go Core SDK
+# Contributing
 
-Thank you for your interest in contributing to the IDaaS Go Core SDK! This document outlines the process for contributing bug reports, feature requests, and code changes.
+## Toolchains
 
-## Prerequisites
+| Task | Version |
+| --- | --- |
+| Development, race tests and release artifacts | Go 1.27.4 |
+| SDK compatibility | Go 1.18 |
+| Samples / slog adapter minimum | Go 1.21 |
+| Lint | Go 1.22.x and golangci-lint v1.62.0 |
+| Source vulnerability analysis | Go 1.26.11 and govulncheck v1.10.0 |
 
-- Go 1.18 or above (the SDK targets Go 1.18 as the minimum version)
-- `golangci-lint` (latest stable)
-- Git
+[CI](.github/workflows/ci.yml) defines the current tool versions and coverage threshold.
 
-## Development Setup
+## Local checks
 
-```bash
-# Clone the repository
+```sh
 git clone https://github.com/cloud-idaas/idaas-go-core-sdk.git
 cd idaas-go-core-sdk
-
-# Verify the build
 go build ./...
-
-# Run tests with race detector
+go vet ./...
 go test -race ./...
-
-# Run linter
-golangci-lint run
+go run ./scripts/sdk-check comments
+bash scripts/test-integration-output.sh
+(cd samples && go build ./...)
+(cd logger/adapters/slog && go test ./...)
 ```
 
-## Code Style
+Run `golangci-lint run` with Go 1.22.x. Format Go changes with `gofmt`.
+Real-service tests require separate setup; see [integration tests](integration/README.md).
 
-1. **gofmt**: All code must be formatted with `gofmt`. CI will reject unformatted code.
-2. **golangci-lint**: All lint checks must pass. See `.golangci.yml` for configuration.
-3. **Go conventions**: Follow [Effective Go](https://go.dev/doc/effective_go) and the [Go Code Review Comments](https://github.com/golang/go/wiki/CodeReviewComments).
+## Vulnerability checks
 
-## Pull Request Process
+Check both source modules and an artifact built with the release toolchain:
 
-1. **Fork & Branch**: Fork the repository and create a feature branch from `main`.
-2. **Write Tests**: All new functionality must include tests. Aim for meaningful coverage of the code paths you add.
-3. **Run Checks**: Before submitting, ensure the following pass:
-   ```bash
-   go build ./...
-   go vet ./...
-   go test -race ./...
-   golangci-lint run
-   ```
-4. **Commit Messages**: Use clear, descriptive commit messages. Reference issues with `#issue-number`.
-5. **Pull Request Description**: Describe what changed and why. Include any breaking changes.
+```sh
+GOTOOLCHAIN=go1.26.11 go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+GOTOOLCHAIN=go1.26.11 govulncheck ./...
+GOTOOLCHAIN=go1.26.11 govulncheck -C samples ./...
+GOTOOLCHAIN=go1.27.4 go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+mkdir -p build
+GOTOOLCHAIN=go1.27.4 go build -C samples -o ../build/vuln-obtain-token ./obtain-token
+govulncheck -mode=binary build/vuln-obtain-token
+```
 
-## Testing Guidelines
+## Pull requests
 
-- Use table-driven tests where appropriate.
-- Test both success and error paths.
-- For concurrency-related code, include `-race` compatible tests.
-- Mock external dependencies (HTTP endpoints, file system) rather than relying on real services.
+1. Branch from `main` and describe the problem, behavior change and compatibility impact.
+2. Add focused tests for changed behavior, including failure paths and concurrency where relevant.
+3. Run the checks above. Use mocks for ordinary tests; keep credentials and local configuration outside Git.
+4. Use a descriptive commit message and reference public issues when applicable.
 
-## Code Review Criteria
+Review covers correctness, credential protection, cancellation/concurrency, error handling and API compatibility.
+Contributions are licensed under [Apache 2.0](LICENSE).
 
-Reviewers will check for:
-
-- **Correctness**: Logic is correct and handles edge cases.
-- **Security**: No secrets in code/logs, TLS is not disabled by default, sensitive data is redacted.
-- **Concurrency**: Proper lock usage, no goroutine leaks, context propagation.
-- **Error Handling**: Errors are wrapped with context, not silently swallowed.
-- **API Stability**: Public API changes are documented and backward-compatible where possible.
-
-## Reporting Security Issues
-
-**Do not open public issues for security vulnerabilities.** Instead, report them privately via [GitHub Security Advisories](https://github.com/cloud-idaas/idaas-go-core-sdk/security/advisories/new) with details. We will respond within 48 hours.
-
-## License
-
-By contributing, you agree that your contributions will be licensed under the [Apache License 2.0](LICENSE).
+Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/cloud-idaas/idaas-go-core-sdk/security/advisories/new).
+Maintainers publish versions using [RELEASE.md](RELEASE.md).

@@ -45,7 +45,7 @@ func TestStaleValueBehaviorConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetCredential 失败: %v", err)
 	}
-	assertCredential(t, cred, "cloud_account_resource:manage_all")
+	assertCredential(t, cred, cfg1.Scope)
 	t.Log("✅ 默认 staleValueBehavior 下 provider 正常工作")
 
 	// 2. 显式设置 BLOCK
@@ -56,7 +56,7 @@ func TestStaleValueBehaviorConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BLOCK 模式下 GetCredential 失败: %v", err)
 	}
-	assertCredential(t, cred2, "cloud_account_resource:manage_all")
+	assertCredential(t, cred2, cfg2.Scope)
 	t.Log("✅ BLOCK 模式下 provider 正常工作")
 
 	// 3. 显式设置 ALLOW
@@ -67,7 +67,7 @@ func TestStaleValueBehaviorConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ALLOW 模式下 GetCredential 失败: %v", err)
 	}
-	assertCredential(t, cred3, "cloud_account_resource:manage_all")
+	assertCredential(t, cred3, cfg3.Scope)
 	t.Log("✅ ALLOW 模式下 provider 正常工作")
 
 	// 4. 显式设置 REFRESH
@@ -78,7 +78,7 @@ func TestStaleValueBehaviorConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("REFRESH 模式下 GetCredential 失败: %v", err)
 	}
-	assertCredential(t, cred4, "cloud_account_resource:manage_all")
+	assertCredential(t, cred4, cfg4.Scope)
 	t.Log("✅ REFRESH 模式下 provider 正常工作")
 
 	t.Log("✅ 三种 staleValueBehavior 配置均能正常工作（过期行为由单元测试覆盖）")

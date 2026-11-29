@@ -56,11 +56,11 @@ func getConcurrently(t *testing.T, p *HumanFederatedOidcTokenProvider, n int, wa
 // 修复前第二次起每次调用都用 refresh token 请求 IdP。
 func TestHumanProvider_ValidTokenNoIdPCalls(t *testing.T) {
 	cachePath := filepath.Join(t.TempDir(), "human-cache.json")
-	writeBoundaryCacheFile(t, cachePath, "test-cached-at", "test-cached-rt", 3600, time.Now())
 
 	p, calls := countingHumanProvider(t, cachePath, func(int64) *domain.HttpResponse {
 		return &domain.HttpResponse{StatusCode: 200, Body: makeBoundaryTokenJSON("test-unexpected", "rt", 3600)}
 	})
+	writeBoundaryCacheFile(t, p, "test-cached-at", "test-cached-rt", 3600, time.Now())
 
 	for i := 0; i < 10; i++ {
 		cred, err := p.GetCredentialWithContext(context.Background())

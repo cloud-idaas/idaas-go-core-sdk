@@ -60,6 +60,7 @@ func (r *recordingLogger) warnCount(sub string) int {
 // WARN;且 WARN 在每次真正 Initialize 仅一次(幂等 init 不重复记)。
 func TestInitialize_UnsafeIgnoreSSLCert_LogsWarn(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	os.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "test_secret")
@@ -94,6 +95,7 @@ func TestInitialize_UnsafeIgnoreSSLCert_LogsWarn(t *testing.T) {
 // httpClient 不构造、factory 不进入 initialized。
 func TestInitialize_WithTLSEnforcement_RejectsInsecure(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	os.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "test_secret")
@@ -106,7 +108,8 @@ func TestInitialize_WithTLSEnforcement_RejectsInsecure(t *testing.T) {
 		UnsafeIgnoreSSLCert: true,
 	}
 
-	f := GetInstance().WithTLSEnforcement()
+	f := GetInstance()
+	enforceTLSForTest(t, f)
 	err := f.Initialize(cfg)
 	if err == nil {
 		t.Fatal("expected InsecureTLSDisallowed error, got nil")
@@ -124,6 +127,7 @@ func TestInitialize_WithTLSEnforcement_RejectsInsecure(t *testing.T) {
 // 不误伤正常(unsafeIgnoreSslCert=false/未设)配置:零回归。
 func TestInitialize_WithTLSEnforcement_AllowsSecure(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	os.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "test_secret")
@@ -136,7 +140,8 @@ func TestInitialize_WithTLSEnforcement_AllowsSecure(t *testing.T) {
 		// UnsafeIgnoreSSLCert 默认 false
 	}
 
-	f := GetInstance().WithTLSEnforcement()
+	f := GetInstance()
+	enforceTLSForTest(t, f)
 	if err := f.Initialize(cfg); err != nil {
 		t.Fatalf("enforcement mode must allow secure config, got: %v", err)
 	}
@@ -145,11 +150,25 @@ func TestInitialize_WithTLSEnforcement_AllowsSecure(t *testing.T) {
 	}
 }
 
+func enforceTLSForTest(t *testing.T, f *IDaaSCredentialProviderFactory) {
+	t.Helper()
+	f.mu.RLock()
+	previous := f.tlsEnforcement
+	f.mu.RUnlock()
+	f.WithTLSEnforcement()
+	t.Cleanup(func() {
+		f.mu.Lock()
+		f.tlsEnforcement = previous
+		f.mu.Unlock()
+	})
+}
+
 // TestUnsafeIgnoreSSLCert_NotReadFromEnv 验证:UnsafeIgnoreSSLCert
 // 仅由配置 JSON 赋值,无 env var 读取路径(防生产被 env 静默降级关闭 TLS)。
 // 设与不设任意 env,Initialize 不据此翻转 UnsafeIgnoreSSLCert:仅看 cfg 字段。
 func TestUnsafeIgnoreSSLCert_NotReadFromEnv(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	os.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "test_secret")

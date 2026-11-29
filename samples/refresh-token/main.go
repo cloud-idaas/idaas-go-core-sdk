@@ -13,13 +13,14 @@
 // client_id = <应用 ID>
 //
 // 前置条件：
-// 1. 配置文件中已配置 clientId 与 tokenEndpoint
+// 1. 准备完整 SDK 配置，可复用取得 Refresh Token 时的 HUMAN 配置
 // 2. 已通过其它方式（如 Device Code）拿到过 refresh_token
 //
 // 运行方式：
 //
-//	export IDAAS_REFRESH_TOKEN=<your_refresh_token>
-//	go run ./samples/refresh-token
+//	cd samples
+//	export IDAAS_REFRESH_TOKEN='your_refresh_token'
+//	go run ./refresh-token -config /path/to/human-device.json
 package main
 
 import (
@@ -37,21 +38,14 @@ func main() {
 	configPath := flag.String("config", "", "path to IDaaS client config file; empty means use default priority")
 	flag.Parse()
 
-	// 1. 加载配置（仅用于读取 clientId 与 tokenEndpoint，本 sample 直接调用 oauth2 而非走 factory provider）
+	// 1. 加载完整 SDK 配置；续期直接调用 oauth2，不启动 factory provider。
 	reader := config.NewConfigReader()
 	cfg, err := reader.LoadWithPriority(*configPath)
 	if err != nil {
 		log.Fatalf("Failed to load configuration: %v", err)
 	}
 
-	// 2. 校验配置完整性（不走 factory.InitWithConfig，避免 HUMAN 配置 + 非空 scope
-	//    触发后台预热——预热会启动 Device Code 流程并打开浏览器，但本 sample
-	//    只用 OAuth2TokenUtil.RefreshToken 直接续期，不需要预热副作用）。
-	//
-	//    LoadWithPriority 不做端点归一化(裸 hostname 补 https://、
-	//    http→https 升级),Validate 的 validateHttpsUrl 会拒绝裸 hostname。
-	//    factory.Initialize 内部会自动归一化,但本 sample 跳过了 factory,
-	//    需显式调用 NormalizeEndpoints。
+	// 2. 归一化端点并校验完整配置，不触发 Device Code 登录。
 	cfg.NormalizeEndpoints()
 	validator := config.NewConfigValidator()
 	if err = validator.Validate(cfg); err != nil {

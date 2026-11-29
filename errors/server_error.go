@@ -14,10 +14,24 @@ type ServerError struct {
 }
 
 func (e *ServerError) Error() string {
-	if e.Cause != nil {
-		return fmt.Sprintf("[%s] %s (HTTP %d): %v", e.Code, e.Message, e.StatusCode, e.Cause)
+	code := e.Code
+	if oauthErr, ok := e.Cause.(*OAuth2Error); ok && oauthErr != nil && code == oauthErr.OAuthCode {
+		code = oauthErr.logCode()
 	}
-	return fmt.Sprintf("[%s] %s (HTTP %d)", e.Code, e.Message, e.StatusCode)
+	if e.Cause != nil {
+		return fmt.Sprintf("[%s] %s (HTTP %d): %v", code, e.Message, e.StatusCode, e.Cause)
+	}
+	return fmt.Sprintf("[%s] %s (HTTP %d)", code, e.Message, e.StatusCode)
+}
+
+// String preserves the safe error summary when formatting a copied value.
+func (e ServerError) String() string {
+	return e.Error()
+}
+
+// GoString also protects Go-syntax formatting of values and pointers.
+func (e ServerError) GoString() string {
+	return e.Error()
 }
 
 func (e *ServerError) ErrorCode() string {

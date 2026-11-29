@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 
+	"github.com/cloud-idaas/idaas-go-core-sdk/config"
 	"github.com/cloud-idaas/idaas-go-core-sdk/credential"
 )
 
@@ -14,19 +15,30 @@ import (
 type PluginCredentialProvider interface {
 	GetName() string
 
-	// GetIDaaSCredential 根据 scope 获取完整的 IDaaS 凭证
-	// 插件自行负责与外部系统交互（如阿里云 EIAM OpenAPI），SDK 不参与
-	GetIDaaSCredential(scope string) (credential.IDaaSCredential, error)
+	// GetIDaaSCredential obtains a standard token response for the requested scope.
+	// The plugin owns the response; Core validates and copies it before caching.
+	// ExpiresIn is a positive lifetime in seconds. A nil ExpiresAt means absent;
+	// a supplied ExpiresAt must be a positive future Unix timestamp in seconds.
+	GetIDaaSCredential(scope string) (*credential.IDaaSTokenResponse, error)
 }
 
-// PluginCredentialProviderWithContext 是 PluginCredentialProvider 的可选扩展接口。
+// PluginCredentialProviderWithContext is the optional context-aware contract.
+// It allows Core's refresh cancellation and timeout to reach plugin work.
 //
-// PluginCredentialProvider.GetIDaaSCredential 不接收 context,插件无法
-// 感知调用方的取消/超时,长时间挂起的插件调用会阻塞缓存刷新的 singleflight leader,
-// 使所有 waiter 一起挂起。实现了本接口的插件会被优先使用 context 版本。
-//
-// 旧插件无需改动——SDK 通过类型断言检测,未实现本接口时回退到无 context 版本。
-// 本接口为可选契约,不破坏 v0.x beta 的 API 兼容性。
+// Plugins using the standard response contract may omit this interface.
+// Core then falls back to GetIDaaSCredential, whose work cannot be canceled.
 type PluginCredentialProviderWithContext interface {
-	GetIDaaSCredentialWithContext(ctx context.Context, scope string) (credential.IDaaSCredential, error)
+	// GetIDaaSCredentialWithContext follows the standard response contract and
+	// must honor ctx cancellation and deadlines.
+	GetIDaaSCredentialWithContext(ctx context.Context, scope string) (*credential.IDaaSTokenResponse, error)
+}
+
+// PluginCredentialProviderWithConfig is the preferred optional plugin contract.
+// Core supplies an independent configuration snapshot for each invocation and
+// selects this interface before PluginCredentialProviderWithContext. Plugins
+// must honor ctx and support concurrent calls for independent scopes.
+type PluginCredentialProviderWithConfig interface {
+	// GetIDaaSCredentialWithConfig follows the same token response contract as
+	// GetIDaaSCredential. Changing cfg does not change Core's configuration.
+	GetIDaaSCredentialWithConfig(ctx context.Context, scope string, cfg *config.IDaaSClientConfig) (*credential.IDaaSTokenResponse, error)
 }

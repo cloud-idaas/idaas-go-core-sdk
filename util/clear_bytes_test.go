@@ -69,8 +69,8 @@ func TestSignJwtHS256_ClearsSecret_OnPanic(t *testing.T) {
 // TestParsePrivateKeyFromPEM_ClearsPemData 验证:ParsePrivateKeyFromPEM
 // 解析完成后清零 pemData 副本(PEM 私钥明文不在堆上驻留)。
 func TestParsePrivateKeyFromPEM_ClearsPemData(t *testing.T) {
-	// 用真实 RSA 私钥(512bit,够小供测试快速生成)构造合法 PKCS1 PEM。
-	priv, err := rsa.GenerateKey(rand.Reader, 512)
+	// 使用 2048 位 RSA 夹具，兼容新工具链的最小密钥策略，不关闭安全检查。
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("rsa.GenerateKey: %v", err)
 	}

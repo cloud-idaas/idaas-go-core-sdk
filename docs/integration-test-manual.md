@@ -1,1288 +1,266 @@
-# IDaaS Go Core SDK 集成测试操作手册
+# 集成测试手册
 
-> **适用分支**: `main`
-> **最后更新**: 2026-10-22
-> **测试代码位置**: `integration/` 目录
-> **配套脚本**: `scripts/run-integration-item-by-item.sh`（逐项矩阵）、`scripts/run-integration-on-ecs.sh`（ECS 专用）
+环境准备和安全输出命令见[集成测试入口](../integration/README.md)。
+本文列出用例、开关及进阶操作，所有真实认证均使用专用测试实例、应用和凭据。
 
----
+## 术语与操作约定
 
-## 目录
+| 名词 | 在本文中的含义 |
+| --- | --- |
+| Provider／取票 | Provider 是凭证提供者；取票指调用 SDK 获取凭证，结果可能来自仍有效的缓存，不一定产生网络请求 |
+| 预取／自然刷新／硬过期 | 预取在到期前刷新；自然刷新等待 SDK 按真实时钟触发，不手工强制失效；硬过期是令牌绝对截止时间，SDK 不再交付旧令牌 |
+| `Invalidate` | 主动使缓存失效以触发后续重新获取；不能用它替代自然刷新验收 |
+| 协调器／控制目录 | 协调器是测试外部负责修改专用密钥、信任或集群状态的管理程序或操作者；控制目录用于交换准备完成信号，并不是 SDK 自动管理的业务目录 |
+| `*.ready`／`*.checked` | 阶段确认文件；只在对应外部操作完成并回读核实后创建，不能预先批量创建来绕过等待 |
+| JWT／JWKS／kid | 本文的 JWT（JSON Web Token）是签名令牌；JWKS（JSON Web Key Set）是验签公钥集合；kid（Key ID）是令牌头中选择公钥的标识，不能仅凭解码结果判断签名有效 |
+| issuer／audience／subject | 外部 JWT 的签发者、接收方和主体身份；必须与联邦信任匹配。这里的外部 issuer 不一定是 SDK 顶层配置中的 IDaaS `issuer` |
+| SA／TokenRequest／TokenReview | SA 是 Kubernetes ServiceAccount；TokenRequest 签发其令牌，TokenReview 由集群检查令牌是否有效；IDaaS 静态 JWKS 验签不等同于 TokenReview |
 
-- [一、总览](#一总览)
-- [二、环境准备](#二环境准备)
-- [三、测试用例清单](#三测试用例清单)
-- [四、M2M 换票场景](#四m2m-换票场景)
-- [五、链路与行为场景](#五链路与行为场景)
-- [六、负面路径场景](#六负面路径场景)
-- [七、安全修复端到端场景](#七安全修复端到端场景)
-- [八、Factory 公共 API 扩展场景](#八factory-公共-api-扩展场景)
-- [九、WithContext 方法场景](#九withcontext-方法场景)
-- [十、TokenListener 场景](#十tokenlistener-场景)
-- [十一、StaleValueBehavior 场景](#十一stalevaluebehavior-场景)
-- [十二、未实现部署环境场景](#十二未实现部署环境场景)
-- [十三、一键运行全部场景](#十三一键运行全部场景)
-- [十四、常见问题排查](#十四常见问题排查)
-- [附录](#附录)
+STRICT／LENIENT、退避和调用方取消的含义见[缓存与生命周期说明](core-parity-migration.md#token-results-and-refresh)。
+开关值 `on` 表示显式启用该场景；路径变量指向你准备的文件或目录，不能直接使用示例占位值。
+涉及协调器的用例需同时准备测试进程和管理操作；在专用测试环境中执行，结束后恢复外部状态。
+协调器通过下文指定的控制文件推进阶段，不依赖测试日志；状态过滤器会丢弃 `t.Log` 正文。
+每轮使用全新的私有控制目录，不能复用上次的确认文件。
 
----
+## 运行单个用例
 
-## 一、总览
-
-### 1.1 测试架构
-
-本 SDK 集成测试覆盖 **26 个测试用例**，分为四大类：
-
-| 分类 | 用例数 | 说明 |
-|------|--------|------|------|
-| M2M 换票 | 12 | 8 种认证方式 + 多云部署面 + Plugin + 全量回归 |
-| 链路与行为 | 10 | 缓存复用、Token Exchange、Factory API、Refresh Token |
-| 负面路径 | 6 | 错误凭证拒绝 + 凭证防泄漏 |
-| 安全修复 | 3 | 文件权限、浏览器防泄漏、Human Device Flow |
-
-### 1.2 构建标签门控
-
-所有集成测试文件都带 `//go:build integration` 标签：
+从仓库根目录定义状态输出函数。参数依次为用例正则、超时和构建标签：
 
 ```bash
-# 默认编译/测试不包含集成测试（CI 安全）
-go build ./...
-go test ./...
-
-# 显式开启集成测试
-go test -tags integration -v ./integration/
-```
-
-### 1.3 跳过机制
-
-| 条件 | 行为 |
-|------|------|------|
-| `-short` 标志 | 跳过所有集成测试 |
-| `IDAAS_IT=off` / `0` / `false` / `no` | 跳过所有集成测试 |
-| 缺少 `.local/<name>.json` 配置文件 | 跳过对应用例并提示复制命令 |
-| 缺少凭证环境变量 | 跳过对应用例并提示设置命令 |
-| 云元数据服务不可达（ECS/EC2/Azure/GCP） | 跳过对应用例（环境探活失败） |
-| endpoint DNS/连接不可达 | 跳过对应用例（不把环境问题当代码问题） |
-
----
-
-## 二、环境准备
-
-### 2.1 基础环境
-
-| # | 条件 | 校验命令 | 最低版本 |
-|---|------|----------|----------|
-| 1 | Go 已安装 | `go version` | 1.18 |
-| 2 | 代码已拉取且可编译 | `go vet -tags integration ./integration/` | - |
-| 3 | 时钟同步（JWT nbf/exp 校验依赖） | `date -u` 与 UTC 偏差 < 5min | - |
-
-### 2.2 配置与凭证准备
-
-#### 步骤 1：创建本地配置目录
-
-```bash
-cd integration/testdata
-mkdir -p .local
-```
-
-> **安全提示**：`testdata/.local/` 已被 `.gitignore` 忽略，所有真实配置和凭证都存放在此，**切勿提交到仓库**。
-
-#### 步骤 2：复制配置文件模板
-
-按需复制要测试的场景模板：
-
-```bash
-cd integration/testdata
-
-# 按需复制 - 只复制你要测试的场景即可
-for n in client_secret_basic client_secret_post client_secret_jwt private_key_jwt pca \
-         pkcs7 pkcs7_aws_ec2 oidc_computer oidc_kubernetes oidc_azure_vm oidc_google_vm; do
-  cp "$n.example.json" ".local/$n.json"
-done
-```
-
-#### 步骤 3：编辑配置文件，填入真实值
-
-每个 `.local/<name>.json` 都需要替换以下占位字段：
-
-| 占位字段 | 说明 | 获取方式 |
-|----------|------|----------|
-| `idaasInstanceId` | IDaaS 实例 ID（如 `idaas_xxx`） | IDaaS 控制台 - 实例详情 |
-| `clientId` | 应用客户端 ID（如 `app_xxx`） | IDaaS 控制台 - 应用详情 |
-| `issuer` | OAuth2 Issuer URL | IDaaS 控制台 - 应用 - OAuth2 元数据 |
-| `tokenEndpoint` | Token 端点 URL | `https://<实例域名>/api/v2/iauths_system/oauth2/token` |
-| `scope` | 授权范围 | 格式：`urn:cloud:idaas:pam\|urn:alibaba:idaas:scope:<resource>:<action>` |
-| `applicationFederatedCredentialName` | 联邦凭证名称 | IDaaS 控制台 - 应用 - 联邦凭证 |
-
-**示例**（以 `client_secret_basic` 为例）：
-
-```bash
-vim .local/client_secret_basic.json
-```
-
-```json
-{
-  "idaasInstanceId": "idaas_actual_instance_id",
-  "clientId": "app_actual_client_id",
-  "issuer": "https://my-instance.example.com/api/v2/iauths_system/oauth2",
-  "tokenEndpoint": "https://my-instance.example.com/api/v2/iauths_system/oauth2/token",
-  "scope": "urn:cloud:idaas:pam|urn:alibaba:idaas:scope:cloud_account_resource:manage_all",
-  "httpConfiguration": { "connectTimeout": 5000, "readTimeout": 10000 },
-  "authnConfiguration": {
-    "identityType": "CLIENT",
-    "clientSecretEnvVarName": "IDAAS_CLIENT_SECRET",
-    "authnMethod": "CLIENT_SECRET_BASIC"
-  }
+set -o pipefail
+run_case() {
+  go test -count=1 -json -tags="${3:-integration}" \
+    -run "$1" -timeout "${2:-5m}" ./integration 2>&1 |
+    go run ./scripts/sdk-check test-summary
 }
-```
-
-#### 步骤 4：准备凭证
-
-```bash
-cp credentials.env.example .local/credentials.env
-vim .local/credentials.env
-```
-
-凭证文件内容：
-
-```bash
-# client_secret 方式需要（TC-01/02/03）
-IDAAS_CLIENT_SECRET=your-actual-client-secret
-
-# 私钥方式需要（TC-04/05），可填 PEM 原文或文件路径
-IDAAS_PRIVATE_KEY=testdata/.local/your-client.key
-```
-
-**私钥文件准备**（TC-04/05 需要）：
-
-```bash
-cp /path/to/your/private.key .local/your-client.key
-chmod 600 .local/your-client.key
-```
-
-#### 步骤 5：OIDC 场景的 ID Token 文件（TC-08 需要）
-
-```bash
-export OIDC_TOKEN_FILE_PATH=/path/to/your/id-token.jwt
-```
-
-> **注意**：ID Token 必须是由 IDaaS 联邦凭证信任的 issuer 签发的有效 JWT，过期 token 会被服务端拒绝。
-
-### 2.3 网络连通性验证
-
-```bash
-# 验证 IDaaS endpoint 可达
-curl -s -o /dev/null -w '%{http_code}\n' https://your-instance.example.com/api/v2/iauths_system/oauth2/token
-# 期望：非 000（000 表示 DNS/连接失败）
-```
-
----
-
-## 三、测试用例清单
-
-| 编号 | 用例名 | 场景 | 配置文件 | 所需凭证/环境 | 自动化 | 运行状态（2026-10-23） |
-|------|--------|------|----------|---------------|--------|------|
-| TC-01 | `TestClientSecretBasic` | M2M client_secret_basic | `.local/client_secret_basic.json` | `IDAAS_CLIENT_SECRET` | 全自动  | ✅ PASS |
-| TC-02 | `TestClientSecretPost` | M2M client_secret_post | `.local/client_secret_post.json` | `IDAAS_CLIENT_SECRET` | 全自动  | ✅ PASS |
-| TC-03 | `TestClientSecretJwt` | M2M client_secret_jwt (HS256) | `.local/client_secret_jwt.json` | `IDAAS_CLIENT_SECRET` | 全自动  | ✅ PASS |
-| TC-04 | `TestPrivateKeyJwt` | M2M private_key_jwt (RS256/ES256) | `.local/private_key_jwt.json` | `IDAAS_PRIVATE_KEY` | 全自动  | ✅ PASS |
-| TC-05 | `TestPCA` | M2M PrivateCA | `.local/pca.json` | `IDAAS_PRIVATE_KEY` + 证书 | 全自动  | ✅ PASS |
-| TC-06 | `TestPkcs7` | M2M PKCS7 @ 阿里云 ECS | `.local/pkcs7.json` | 阿里云 ECS 实例 | 全自动（非 ECS 自动 skip）  | ⏭️ SKIP（需阿里云 ECS） |
-| TC-07 | `TestPkcs7AwsEc2` | M2M PKCS7 @ AWS EC2 | `.local/pkcs7_aws_ec2.json` | AWS EC2 实例 | 全自动（非 EC2 自动 skip）  | ⏭️ SKIP（需 AWS EC2） |
-| TC-08 | `TestOidc` | M2M OIDC @ COMPUTER | `.local/oidc_computer.json` | ID Token 文件 | 全自动  | ⏭️ SKIP（需 OIDC_TOKEN_FILE_PATH） |
-| TC-09 | `TestOidcKubernetes` | M2M OIDC @ K8s | `.local/oidc_kubernetes.json` | 集群内 Pod | 全自动（非 K8s 自动 skip）  | ⏭️ SKIP（需 K8s 集群） |
-| TC-10 | `TestOidcAzureVm` | M2M OIDC @ Azure VM | `.local/oidc_azure_vm.json` | Azure VM + MI | 全自动（非 Azure 自动 skip）  | ⏭️ SKIP（需 Azure VM） |
-| TC-11 | `TestOidcGoogleVm` | M2M OIDC @ GCE VM | `.local/oidc_google_vm.json` | GCE VM | 全自动（非 GCP 自动 skip）  | ⏭️ SKIP（需 GCE VM） |
-| TC-12 | `TestPluginAuthn` | M2M PLUGIN | 复用 `client_secret_basic` | `IDAAS_CLIENT_SECRET` | 全自动  | ✅ PASS |
-| TC-13 | `TestAllAuthnMethods` | 全认证方式回归 | 逐个加载 | 全部 | 全自动  | ✅ PASS |
-| TC-14 | `TestCachedCredentialIsReused` | 缓存复用 | `.local/client_secret_basic.json` | `IDAAS_CLIENT_SECRET` | 全自动  | ✅ PASS |
-| TC-15 | `TestTokenExchange` | RFC 8693 令牌交换 | `.local/client_secret_post.json` | `IDAAS_CLIENT_SECRET` + 实例开通 token-exchange | 全自动  | ❌ FAIL（服务端 token 校验问题） |
-| TC-16 | `TestFactoryPublicApiFlow` | Factory 公共 API 完整流程 | `.local/client_secret_basic.json` | `IDAAS_CLIENT_SECRET` | 全自动  | ✅ PASS |
-| TC-17 | `TestRefreshTokenRenewal` | Refresh Token 续期 | `.local/client_secret_basic.json` | `IDAAS_REFRESH_TOKEN` | 半自动（需先获取 refresh_token）  | ⏭️ SKIP（需 IDAAS_REFRESH_TOKEN） |
-| TC-18 | `TestWrongClientSecretInvalidClient` | 错误凭证拒绝 + 防泄漏 | `.local/client_secret_basic.json` | `IDAAS_CLIENT_SECRET` | 全自动  | ❌ FAIL（服务端错误码不匹配） |
-| TC-19 | `TestFileOidcPermissionCheck_RealTokenFile` | OIDC 文件权限校验 | `.local/oidc_computer.json` | ID Token 文件 | 全自动  | ⏭️ SKIP（需 OIDC_TOKEN_FILE_PATH） |
-| TC-20 | `TestOpenBrowser_RealSubprocess_NoUserCodeLeak` | 浏览器 user_code 防泄漏 | - | `IDAAS_IT_BROWSER=on` | 需手动开启（会弹浏览器）  | ⏭️ SKIP（需 IDAAS_IT_BROWSER=on） |
-| TC-21 | `TestHumanFederatedDeviceFlow_RealIdP` | Human Device Flow 端到端 | `.local/human_federated.json` | `IDAAS_IT_HUMAN_FLOW=on` + 人工扫码 | 需人工扫码  | ⏭️ SKIP（需人工扫码） |
-| TC-22 | `TestFactoryOtherApis` | Factory 其他公共 API | `.local/client_secret_basic.json` | `IDAAS_CLIENT_SECRET` | 全自动  | ✅ PASS（已修复 endpoint 规范化断言） |
-| TC-23 | `TestGetCredentialWithContext` | WithContext 方法（context 支持） | `.local/client_secret_basic.json` | `IDAAS_CLIENT_SECRET` | 全自动  | ✅ PASS（已修复 context 取消断言） |
-| TC-24 | `TestGetCredentialWithDeadline` | WithContext 方法（deadline 超时） | `.local/client_secret_basic.json` | `IDAAS_CLIENT_SECRET` | 全自动  | ✅ PASS |
-| TC-25 | `TestTokenListener` | TokenListener 生命周期事件 | `.local/client_secret_basic.json` | `IDAAS_CLIENT_SECRET` | 全自动  | ✅ PASS |
-| TC-26 | `TestStaleValueBehaviorConfig` | StaleValueBehavior 配置解析 | `.local/client_secret_basic.json` | `IDAAS_CLIENT_SECRET` | 全自动  | ✅ PASS |
-| TC-27 | `TestUnsupportedDeployEnvironment` | 未实现部署环境报错 | `.local/client_secret_basic.json` | `IDAAS_CLIENT_SECRET` | 全自动  | ✅ PASS（已修复为 PKCS7/OIDC 认证方式测试） |
-
-### 3.2 测试运行状态汇总（2026-10-23）
-
-**测试环境**：本地开发机（macOS）
-**测试配置**：client_secret_basic/post/jwt、private_key_jwt、pca 已配置
-
-| 状态 | 数量 | 占比 | 说明 |
-|------|------|------|------|
-| ✅ PASS | 15 | 56% | 测试通过 |
-| ⏭️ SKIP | 10 | 37% | 环境不具备，自动跳过 |
-| ❌ FAIL | 2 | 7% | 需要修复 |
-
-**PASS 用例**：
-- TC-01 ~ TC-05：5 种 M2M 认证方式（client_secret_basic/post/jwt、private_key_jwt、pca）
-- TC-12：Plugin 认证
-- TC-13：全认证方式回归
-- TC-14：缓存复用
-- TC-16：Factory 公共 API 完整流程
-- TC-22 ~ TC-27：新增的 6 个测试用例（Factory 其他 API、WithContext、TokenListener、StaleValueBehavior、未实现部署环境）
-
-**SKIP 用例**（环境不具备）：
-- TC-06：需阿里云 ECS 实例
-- TC-07：需 AWS EC2 实例
-- TC-08：需 OIDC_TOKEN_FILE_PATH 环境变量
-- TC-09：需 K8s 集群
-- TC-10：需 Azure VM
-- TC-11：需 GCE VM
-- TC-17：需 IDAAS_REFRESH_TOKEN 环境变量
-- TC-19：需 OIDC_TOKEN_FILE_PATH 环境变量
-- TC-20：需 IDAAS_IT_BROWSER=on 环境变量
-- TC-21：需人工扫码
-
-**FAIL 用例**（需修复）：
-- TC-15：TestTokenExchange - 服务端报 `Invalid subject_token, _idaas_tag in subject_token invalid`，可能是测试环境的 token 格式问题
-- TC-18：TestWrongClientSecretInvalidClient - 服务端返回 `invalid_client_credential` 而不是 RFC 6749 标准的 `invalid_client`
-
-**修复建议**：
-1. TC-15：检查 IDaaS 实例是否开通 token-exchange，或联系服务端确认 subject_token 格式要求
-2. TC-18：更新测试断言，接受 `invalid_client_credential` 作为合法错误码（服务端实现与 RFC 6749 有差异）
-
-
----
-
-## 四、M2M 换票场景
-
-### TC-01: client_secret_basic
-
-**认证方式**：HTTP Basic Authentication（client_id:client_secret 经 URL 编码后 Base64 放入 Authorization 头）
-
-**前置条件**：
-1. IDaaS 控制台已创建应用，认证方式为 `client_secret_basic`
-2. 已获取 client_secret
-
-**操作步骤**：
-
-```bash
-# 1. 确认配置文件已就绪
-cat integration/testdata/.local/client_secret_basic.json | grep -E 'clientId|tokenEndpoint'
-
-# 2. 确认凭证已设置
-export IDAAS_CLIENT_SECRET="your-actual-secret"
-# 或写入 credentials.env 文件（已配置则跳过）
-
-# 3. 运行测试
-cd /path/to/idaas-go-core-sdk
-go test -count=1 -tags integration -v -run TestClientSecretBasic$ ./integration/
-```
-
-**预期结果**：
-```
---- PASS: TestClientSecretBasic (x.xxxs)
-    support_test.go:xxx: ✅ 获取成功 token=xxxxxxxx...yyyyyyyy type=Bearer expires_in=3600 scope=...
-    support_test.go:xxx:    JWT header: alg=RS256 kid=xxx
-```
-
-**断言内容**：
-- `AccessToken` 非空
-- `TokenType` = `Bearer`
-- `ExpiresIn` > 0
-- `Scope` 包含 `cloud_account_resource:manage_all`
-
-**失败排查**：
-
-| 现象 | 原因 | 解决方案 |
-|------|------|----------|------|
-| `invalid_client` | client_secret 错误 | 核对 `IDAAS_CLIENT_SECRET` 环境变量 |
-| `DnsLookupFailed` | endpoint 域名不可解析 | 检查网络/DNS |
-| `ConnectTimeOut` | endpoint 不可达 | 检查防火墙/VPC 网络 |
-| `SKIP` | 配置文件缺失 | 按 2.2 节准备 |
-
----
-
-### TC-02: client_secret_post
-
-**认证方式**：client_secret 放在 POST 请求体中（form 参数）
-
-**操作步骤**：
-
-```bash
-# 1. 编辑配置
-vim integration/testdata/.local/client_secret_post.json
-# 填入真实的 idaasInstanceId / clientId / tokenEndpoint
-
-# 2. 运行
-go test -count=1 -tags integration -v -run TestClientSecretPost$ ./integration/
-```
-
-**预期结果**：同 TC-01，看到 `--- PASS` + `✅ 获取成功`。
-
----
-
-### TC-03: client_secret_jwt
-
-**认证方式**：用 client_secret 作为 HMAC-SHA256 密钥签名 JWT 断言（HS256）
-
-**操作步骤**：
-
-```bash
-# 1. 编辑配置
-vim integration/testdata/.local/client_secret_jwt.json
-
-# 2. 运行
-go test -count=1 -tags integration -v -run TestClientSecretJwt$ ./integration/
-```
-
-**预期结果**：
-```
---- PASS: TestClientSecretJwt
-    JWT header: alg=HS256 ...
-```
-
-> **注意**：JWT header 中 `alg=HS256` 确认走的是 HMAC-SHA256 签名路径。
-
----
-
-### TC-04: private_key_jwt
-
-**认证方式**：用 RSA/EC 私钥签名 JWT 断言（RS256/ES256）
-
-**前置条件**：
-1. 已生成 RSA 或 EC 私钥
-2. 公钥已上传至 IDaaS 应用配置
-
-**操作步骤**：
-
-```bash
-# 1. 准备私钥
-cp /path/to/your/private.key integration/testdata/.local/your-client.key
-chmod 600 integration/testdata/.local/your-client.key
-
-# 2. 编辑配置（privateKeyEnvVarName 指向环境变量名）
-vim integration/testdata/.local/private_key_jwt.json
-
-# 3. 设置私钥环境变量（PEM 原文或文件路径均可）
-export IDAAS_PRIVATE_KEY="integration/testdata/.local/your-client.key"
-
-# 4. 运行
-go test -count=1 -tags integration -v -run TestPrivateKeyJwt$ ./integration/
-```
-
-**预期结果**：
-```
---- PASS: TestPrivateKeyJwt
-    JWT header: alg=RS256 kid=xxx   # 或 ES256
-```
-
----
-
-### TC-05: PCA (PrivateCA)
-
-**认证方式**：X.509 客户端证书 + 私钥签名 JWT 断言
-
-**前置条件**：
-1. 已签发 X.509 客户端证书（叶子证书 + 中间 CA）
-2. 私钥与叶子证书配对
-3. IDaaS 联邦凭证已登记 CA 材料
-
-**操作步骤**：
-
-```bash
-# 1. 编辑配置（需填入证书原文）
-vim integration/testdata/.local/pca.json
-```
-
-配置中需要填写的关键字段：
-
-```json
-{
-  "authnConfiguration": {
-    "authnMethod": "PCA",
-    "privateKeyEnvVarName": "IDAAS_PRIVATE_KEY",
-    "applicationFederatedCredentialName": "your-federated-credential-name",
-    "clientX509Certificate": "-----BEGIN CERTIFICATE-----\n<叶子证书>\n-----END CERTIFICATE-----\n",
-    "x509CertChains": "-----BEGIN CERTIFICATE-----\n<中间CA证书>\n-----END CERTIFICATE-----"
-  }
-}
-```
-
-```bash
-# 2. 设置私钥
-export IDAAS_PRIVATE_KEY="integration/testdata/.local/your-pca.key"
-
-# 3. 运行
-go test -count=1 -tags integration -v -run TestPCA$ ./integration/
-```
-
-**失败排查**：
-
-| 现象 | 原因 | 解决方案 |
-|------|------|----------|------|
-| 证书链校验失败 | `x509CertChains` 缺少中间 CA 或 Root CA | 补全证书链 |
-| `invalid_client` | 叶子证书与私钥不配对 | 确认私钥与 `clientX509Certificate` 匹配 |
-
----
-
-### TC-06: PKCS7 @ 阿里云 ECS
-
-**认证方式**：从 ECS IMDSv2 获取 PKCS7 签名的实例身份文档作为断言
-
-**前置条件**：
-1. **必须在阿里云 ECS 实例上运行**（开发机上会自动 skip）
-2. 实例元数据访问未被禁用
-3. IDaaS 联邦凭证已登记 ECS 实例身份
-
-**操作步骤**：
-
-```bash
-# 1. 确认在 ECS 实例上
-cat /sys/class/dmi/id/product_name  # 应包含 "ECS" 或 "Alinux"
-
-# 2. 验证 IMDSv2 可达
-curl -s -X PUT -H "x-aliyun-ecs-metadata-token-ttl-seconds: 60" \
-  http://100.100.100.200/latest/api/token && echo
-# 有输出 = IMDSv2 可用
-
-# 3. 编辑配置
-vim integration/testdata/.local/pkcs7.json
-# 填入 idaasInstanceId / clientId / tokenEndpoint / applicationFederatedCredentialName
-
-# 4. 运行
-go test -count=1 -tags integration -v -run 'TestPkcs7$' ./integration/
-```
-
-> **注意**：正则用 `TestPkcs7$`（带 `$` 锚定），避免误匹配 `TestPkcs7AwsEc2`。
-
-**预期结果**：`--- PASS: TestPkcs7` + `✅ 获取成功`
-
-**失败排查**：
-
-| 现象 | 原因 | 解决方案 |
-|------|------|----------|------|
-| `SKIP`（IMDS 探活失败） | 不在 ECS 上 | 确认实例类型 |
-| `invalid_client` | 联邦凭证名称不匹配 | 核对 `applicationFederatedCredentialName` |
-| `DnsLookupFailed` | VPC DNS 无法解析 IDaaS 域名 | 检查 VPC DNS 配置或 hosts 条目 |
-
-**ECS 专用脚本**（推荐）：
-
-```bash
-./scripts/run-integration-on-ecs.sh
-```
-
----
-
-### TC-07: PKCS7 @ AWS EC2
-
-**认证方式**：从 AWS EC2 IMDSv2 获取 PKCS7 签名的实例身份文档
-
-**前置条件**：
-1. **必须在 AWS EC2 实例上运行**
-2. 实例启用 IMDSv2
-3. IDaaS 联邦凭证登记了对应 AWS 账号的 `aws_account_id`
-
-**操作步骤**：
-
-```bash
-# 1. 确认 IMDSv2 可用
-TOKEN=$(curl -s -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' \
-  http://169.254.169.254/latest/api/token)
-echo "Token length: ${#TOKEN}"
-
-# 2. 查看实例 accountId（需与 IDaaS 登记一致）
-curl -s -H "X-aws-ec2-metadata-token: $TOKEN" \
-  http://169.254.169.254/latest/dynamic/instance-identity/document | python3 -m json.tool
-
-# 3. 编辑配置
-vim integration/testdata/.local/pkcs7_aws_ec2.json
-
-# 4. 运行
-go test -count=1 -tags integration -v -run TestPkcs7AwsEc2$ ./integration/
-```
-
----
-
-### TC-08: OIDC @ COMPUTER (本地开发)
-
-**认证方式**：从本地文件读取 OIDC ID Token 作为断言（COMPUTER 模式不回落 K8s 默认路径）
-
-**前置条件**：
-1. 有 IDaaS 联邦凭证信任的 issuer 签发的有效 ID Token（JWT 文件）
-2. Token 未过期
-
-**操作步骤**：
-
-```bash
-# 1. 准备 ID Token 文件
-export OIDC_TOKEN_FILE_PATH=/path/to/your/id-token.jwt
-
-# 2. 编辑配置
-vim integration/testdata/.local/oidc_computer.json
-# oidcTokenFilePath 或 oidcTokenFilePathEnvVarName 指向 token 文件
-
-# 3. 运行
-go test -count=1 -tags integration -v -run 'TestOidc$' ./integration/
-```
-
-> **注意**：正则用 `TestOidc$`（带 `$`），避免误匹配 `TestOidcKubernetes` 等。
-
----
-
-### TC-09: OIDC @ KUBERNETES
-
-**认证方式**：从 K8s Service Account Token 获取 OIDC 断言
-
-**前置条件**：
-1. **必须在 K8s 集群内 Pod 中运行**
-2. IDaaS 联邦凭证信任该集群 API Server 的 OIDC issuer
-3. Token 的 `aud` 与 IDaaS 联邦凭证约定匹配
-
-**操作步骤**：
-
-```bash
-# 方式一：在 Pod 内直接运行
-kubectl exec -it <pod> -- bash -lc \
-  'cd /path/to/sdk && go test -count=1 -tags integration -v -run TestOidcKubernetes ./integration/'
-
-# 方式二：开发机上生成 SA token
-kubectl create token <service-account> \
-  --audience=<IDaaS联邦凭证约定的audience> \
-  --output=/tmp/sa.jwt
-export OIDC_TOKEN_FILE_PATH=/tmp/sa.jwt
-go test -count=1 -tags integration -v -run TestOidcKubernetes ./integration/
-```
-
-**失败排查**：
-
-| 现象 | 原因 | 解决方案 |
-|------|------|----------|------|
-| `invalid_grant` | audience 不匹配 | `jwt decode` SA token 核对 `aud` 字段 |
-| issuer 不匹配 | 集群 issuer URL 与 IDaaS 登记不一致 | `kubectl get --raw /.well-known/openid-configuration` 核对 |
-
----
-
-### TC-10: OIDC @ AZURE_VM
-
-**认证方式**：从 Azure IMDS 获取 Managed Identity 的 ARM resource token
-
-**前置条件**：
-1. **必须在绑定了 MI（系统或用户指派）的 Azure VM 上运行**
-2. IDaaS 联邦凭证登记了该 MI 的 issuer/subject 规则
-
-**操作步骤**：
-
-```bash
-# 1. 验证 MI 可用
-curl -s -H 'Metadata: true' \
-  'http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fmanagement.azure.com%2F' \
-  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"][:40])'
-# 有输出 = MI 可用
-
-# 2. 编辑配置
-vim integration/testdata/.local/oidc_azure_vm.json
-
-# 3. 运行
-go test -count=1 -tags integration -v -run TestOidcAzureVm ./integration/
-```
-
----
-
-### TC-11: OIDC @ GOOGLE_VM
-
-**认证方式**：从 GCE 元数据服务获取 ID Token
-
-**前置条件**：
-1. **必须在 GCE VM 上运行**（`metadata.google.internal` 仅 GCP 内可解析）
-2. GCE VM 挂载的 service account 与 IDaaS 联邦凭证登记一致
-
-**操作步骤**：
-
-```bash
-# 1. 验证 GCP 元数据服务
-curl -s -H 'Metadata-Flavor: Google' http://metadata.google.internal/ -o /dev/null -w '%{http_code}\n'
-# 期望：200
-
-# 2. 编辑配置
-vim integration/testdata/.local/oidc_google_vm.json
-
-# 3. 运行
-go test -count=1 -tags integration -v -run TestOidcGoogleVm ./integration/
-```
-
----
-
-### TC-12: PLUGIN 认证
-
-**认证方式**：进程内注册自定义插件，SDK 不发起 HTTP 请求，由插件自行获取完整 token
-
-**特殊说明**：Plugin 认证不由配置文件驱动（`plugin.example.json` 仅供参考），测试进程内注册一个回声插件（`integration_echo`），内部委托给真实的 `client_secret_basic` 链路。
-
-**操作步骤**：
-
-```bash
-# 无需额外配置，测试内部自动处理
-go test -count=1 -tags integration -v -run TestPluginAuthn ./integration/
-```
-
-**预期结果**：
-```
---- PASS: TestPluginAuthn (x.xxxs)
-    --- PASS: TestPluginAuthn/unknown_plugin (x.xxxs)
-    --- PASS: TestPluginAuthn/empty_plugin_name (x.xxxs)
-```
-
-**验证内容**：
-1. 主链路：插件注册 -> 查找 -> scope 透传 -> 凭证回传 -> 拿到有效 Bearer token
-2. 子用例 `unknown_plugin`：未注册的 pluginName -> 返回 `PluginNotFound` 错误
-3. 子用例 `empty_plugin_name`：空 pluginName -> 返回 `PluginNameNotFound` 错误
-
----
-
-## 五、链路与行为场景
-
-### TC-13: 全认证方式回归
-
-**目的**：一次性跑完所有配置驱动的认证方式，输出通过/失败汇总。单个失败不中断其余。
-
-**操作步骤**：
-
-```bash
-go test -count=1 -tags integration -v -run TestAllAuthnMethods ./integration/
-```
-
-**覆盖范围**（11 种，不含 Plugin）：
-- `client_secret_basic` / `client_secret_post` / `client_secret_jwt`
-- `private_key_jwt` / `pca`
-- `pkcs7` / `pkcs7_aws_ec2`
-- `oidc_computer` / `oidc_kubernetes` / `oidc_azure_vm` / `oidc_google_vm`
-
-> **注意**：多云用例在非对应云上会自动 skip，不算失败。
-
----
-
-### TC-14: 缓存复用验证
-
-**目的**：验证同一 provider 第二次取凭证命中缓存（令牌完全一致，且第二次调用明显快于首次）
-
-**操作步骤**：
-
-```bash
-go test -count=1 -tags integration -v -run TestCachedCredentialIsReused ./integration/
-```
-
-**预期结果**：
-```
---- PASS: TestCachedCredentialIsReused
-    obtain_token_test.go:xxx: ✅ 缓存命中，第二次耗时 xxxus
-```
-
-**断言内容**：
-- 两次 `GetCredential()` 返回的 `AccessToken` 完全一致
-- 第二次耗时 < 1 秒（无 HTTP 请求）
-
----
-
-### TC-15: RFC 8693 Token Exchange
-
-**目的**：端到端验证 OAuth2 Token Exchange（RFC 8693）链路
-
-**前置条件**：
-1. IDaaS 实例/应用已开通 `token-exchange` grant 类型
-2. `client_secret_post` 配置就绪
-
-**操作步骤**：
-
-```bash
-# 默认方式：自动用 client_secret_post 链路先获取 subject_token
-go test -count=1 -tags integration -v -run TestTokenExchange ./integration/
-
-# 可选：手动注入 subject_token（某些实例只接受用户态 token 作 subject）
-export IDAAS_SUBJECT_TOKEN="eyJ..."
-export IDAAS_SUBJECT_TOKEN_TYPE="urn:ietf:params:oauth:token-type:id_token"  # 可选
-export IDAAS_EXCHANGE_SCOPE="..."  # 可选，未设则沿用配置 scope
-go test -count=1 -tags integration -v -run TestTokenExchange ./integration/
-```
-
-**预期结果**：
-```
---- PASS: TestTokenExchange
-    --- PASS: TestTokenExchange/missing_subject_token (x.xxxs)
-```
-
-**验证内容**：
-1. 主链路：M2M 取 subject token -> 交换新令牌 -> 返回有效 Bearer token
-2. 子用例 `missing_subject_token`：空 subject_token -> 被正确拒绝
-
-**失败排查**：
-
-| 现象 | 原因 | 解决方案 |
-|------|------|----------|------|
-| `invalid_grant` | 实例未开通 token-exchange | IDaaS 控制台 -> 应用 -> 授权类型 -> 添加 token-exchange |
-| 换出 token 与 subject token 相同 | 服务端为直通语义 | 日志会提示"注意"，非错误 |
-
----
-
-### TC-16: Factory 公共 API 完整流程
-
-**目的**：从用户真实视角验证 `factory.Init` -> 取票 -> 缓存 -> Token Exchange Provider -> Reset 的完整生命周期
-
-**操作步骤**：
-
-```bash
-go test -count=1 -tags integration -v -run TestFactoryPublicApiFlow ./integration/
-```
-
-**验证内容**（5 步）：
-1. `factory.Init(cfgPath)` 成功
-2. `GetIDaaSCredentialProvider()` + `GetCredential()` 返回有效凭证
-3. 第二次 `GetIDaaSCredentialProvider()` + `GetCredential()` 命中缓存（令牌一致）
-4. `GetIDaaSTokenExchangeCredentialProvider()` 创建成功
-5. `factory.Reset()` 后，`GetIDaaSCredentialProvider()` 返回 `FactoryNotInit` 错误
-
----
-
-### TC-17: Refresh Token 续期
-
-**目的**：验证 `oauth2.OAuth2TokenUtil.RefreshToken` 公共 API 的续期链路
-
-**前置条件**：
-1. 需要先通过 Device Code / Human 流程获取一个有效的 `refresh_token`
-2. 设置环境变量 `IDAAS_REFRESH_TOKEN`
-
-**操作步骤**：
-
-```bash
-# 1. 获取 refresh_token（通过 device code 流程或从其他渠道取得）
-# 参考 samples/device-code 或 samples/obtain-token
-
-# 2. 设置环境变量
-export IDAAS_REFRESH_TOKEN="your-refresh-token-value"
-
-# 3. 运行
-go test -count=1 -tags integration -v -run TestRefreshTokenRenewal ./integration/
-```
-
-**预期结果**：
-```
---- PASS: TestRefreshTokenRenewal
-    refresh_token_test.go:xxx: ✅ refresh_token 续期成功（服务端可能轮换 refresh_token：true/false）
-```
-
-> **注意**：若未设置 `IDAAS_REFRESH_TOKEN`，用例会 `SKIP` 并提示。这是设计行为。
-
----
-
-## 六、负面路径场景
-
-### TC-18: 错误凭证拒绝与凭证防泄漏
-
-**目的**：验证错误 client_secret 被真实 endpoint 拒绝，且错误文本/日志不泄漏 secret
-
-**操作步骤**：
-
-```bash
-go test -count=1 -tags integration -v -run TestWrongClientSecretInvalidClient ./integration/
-```
-
-**验证内容**：
-1. 注入假 secret 后换票失败（返回错误）
-2. 错误码包含 `invalid_client`（RFC 6749 标准错误）
-3. `err.Error()` 不包含注入的假 secret 原文
-4. `describeError(err)` 不包含注入的假 secret 原文
-
-**预期结果**：
-```
---- PASS: TestWrongClientSecretInvalidClient
-    negative_test.go:xxx: ✅ 错误凭证正确拒绝且未泄漏 secret: code=invalid_client | ...
-```
-
----
-
-## 七、安全修复端到端场景
-
-### TC-19: OIDC Token 文件权限校验
-
-**目的**：验证 OIDC token 文件权限校验在完整 SDK 装配链路中正确触发，核心契约是 **warn-only 不阻断**
-
-**操作步骤**：
-
-```bash
-# 1. 查看当前 token 文件权限
-ls -la $OIDC_TOKEN_FILE_PATH
-
-# 2. 运行
-go test -count=1 -tags integration -v -run TestFileOidcPermissionCheck_RealTokenFile ./integration/
-```
-
-**验证内容**：
-1. 无论文件权限是否安全，`GetCredential()` 必须成功返回 token（warn-only 不阻断）
-2. 若文件权限为 `0600`（secure）-> 不产生 `insecure_permission` Warn
-3. 若文件 group/other 可读 -> 产生一条 `insecure_permission` Warn
-
-**可选：手动测试不安全权限的告警**
-
-```bash
-chmod 644 $OIDC_TOKEN_FILE_PATH
-go test -count=1 -tags integration -v -run TestFileOidcPermissionCheck_RealTokenFile ./integration/
-# 应看到 Warn 日志但测试仍 PASS
-chmod 600 $OIDC_TOKEN_FILE_PATH
-```
-
----
-
-### TC-20: 浏览器启动 user_code 防泄漏
-
-**目的**：验证真实 `xdg-open`/`open` 子进程下 URL 不泄漏 `user_code`
-
-**前置条件**：需要设置 `IDAAS_IT_BROWSER=on`（会弹出真实浏览器窗口）
-
-**操作步骤**：
-
-```bash
-# 注意：会弹出浏览器窗口！
-IDAAS_IT_BROWSER=on go test -count=1 -tags integration -v \
-  -run TestOpenBrowser_RealSubprocess_NoUserCodeLeak ./integration/
-```
-
-**验证内容**：
-1. 浏览器进程成功启动（或在不支持的平台优雅处理）
-2. 传递给浏览器的 URL 中不包含 `user_code` 参数
-3. 错误日志中不包含 `user_code`（仅保留 `scheme://host`）
-
-> **注意**：默认不运行此用例（需手动开启），因为会弹出浏览器窗口。
-
----
-
-### TC-21: Human Federated Device Flow 端到端
-
-**目的**：验证 Human Device Flow 的完整端到端链路
-
-**前置条件**：
-1. 配置 `.local/human_federated.json`（从模板复制并填入真实 IdP 信息）
-2. 设置 `IDAAS_IT_HUMAN_FLOW=on`（否则仅验证构造不 panic）
-
-**操作步骤**：
-
-```bash
-# 1. 准备配置
-cp integration/testdata/human_federated.example.json integration/testdata/.local/human_federated.json
-vim integration/testdata/.local/human_federated.json
-# 填入真实的 instanceId / clientId / tokenEndpoint / deviceAuthorizationEndpoint
-
-# 2. 仅验证构造（不阻塞，不需要扫码）
-go test -count=1 -tags integration -v -run TestHumanFederatedDeviceFlow_RealIdP ./integration/
-# 预期：SKIP（"跳过阻塞 device flow"）
-
-# 3. 完整端到端（会阻塞等待人工扫码，200s 超时）
-IDAAS_IT_HUMAN_FLOW=on go test -count=1 -tags integration -v \
-  -run TestHumanFederatedDeviceFlow_RealIdP ./integration/
-```
-
-**完整端到端的验证内容**：
-1. 构造 `HumanFederatedOidcTokenProvider` 不 panic
-2. `GetCredentialWithContext(ctx)` 在 200s 内完成（需人工扫码）
-3. 返回有效 `AccessToken`
-4. `~/.cloud_idaas/human-cache/` 目录下有 `.json` 缓存文件写入
-
-**扫码操作**：
-- 测试启动后会输出 `verification_uri` 和 `user_code`
-- 在另一台设备的浏览器中打开 `verification_uri`，输入 `user_code`，完成登录授权
-- SDK 自动轮询 token endpoint 直到授权完成
-
----
-
-
-## 八、Factory 公共 API 扩展场景
-
-### TC-22: Factory 其他公共 API
-
-**目的**：验证 Factory 的其余 8 个公共 API（TC-16 已覆盖 Init/GetIDaaSCredentialProvider/GetIDaaSTokenExchangeCredentialProvider/Reset）
-
-**操作步骤**：
-
-```bash
-go test -count=1 -tags integration -v -run TestFactoryOtherApis ./integration/
-```
-
-**验证内容**（8 个 API）：
-1. `InitWithConfig`：从内存配置初始化（不依赖文件）
-2. `GetIDaaSCredentialProviderByScope`：不同 scope 返回不同 provider，同一 scope 返回同一实例（缓存）
-3. `GetIDaaSTokenExchangeCredentialProviderByScope`：同上
-4. `GetDeveloperApiEndpoint`：返回配置中的 `developerApiEndpoint`
-5. `GetOpenApiEndpoint`：返回配置中的 `openApiEndpoint`
-6. `GetIDaaSInstanceId`：返回配置中的 `idaasInstanceId`
-7. `GetClientId`：返回配置中的 `clientId`
-8. `GetHttpConfig`：返回深拷贝，修改返回值不影响原配置
-
-**预期结果**：
-```
---- PASS: TestFactoryOtherApis (x.xxxs)
-    factory_other_apis_test.go:xx: ✅ InitWithConfig 成功
-    factory_other_apis_test.go:xx: ✅ GetIDaaSCredentialProviderByScope 正确区分不同 scope
-    factory_other_apis_test.go:xx: ✅ GetIDaaSTokenExchangeCredentialProviderByScope 正确区分不同 scope
-    factory_other_apis_test.go:xx: ✅ GetDeveloperApiEndpoint = ...
-    factory_other_apis_test.go:xx: ✅ GetOpenApiEndpoint = ...
-    factory_other_apis_test.go:xx: ✅ GetIDaaSInstanceId = ...
-    factory_other_apis_test.go:xx: ✅ GetClientId = ...
-    factory_other_apis_test.go:xx: ✅ GetHttpConfig 返回深拷贝（ConnectTimeout=...）
-```
-
----
-
-## 九、WithContext 方法场景
-
-### TC-23: WithContext 方法（context 支持）
-
-**目的**：验证 provider 的 `GetCredentialWithContext` 方法支持 context 取消
-
-**操作步骤**：
-
-```bash
-go test -count=1 -tags integration -v -run TestGetCredentialWithContext ./integration/
-```
-
-**验证内容**：
-1. 正常 `context.Background()` 下，行为与不带 context 的版本一致
-2. 带 cancel 的 context（不取消），正常完成
-3. 已取消的 context，立即返回 `context.Canceled` 错误
-
-**预期结果**：
-```
---- PASS: TestGetCredentialWithContext (x.xxxs)
-    with_context_test.go:xx: ✅ GetCredentialWithContext(Background) 成功
-    with_context_test.go:xx: ✅ GetCredentialWithContext(with cancel) 成功
-    with_context_test.go:xx: ✅ 已取消的 context 正确返回错误: context canceled
-```
-
-### TC-24: WithContext 方法（deadline 超时）
-
-**目的**：验证 context deadline 超时行为
-
-**操作步骤**：
-
-```bash
-go test -count=1 -tags integration -v -run TestGetCredentialWithDeadline ./integration/
-```
-
-**验证内容**：
-1. 正常 deadline（30s），成功返回凭证
-2. 极短 deadline（1ns），触发超时（可能命中缓存而不触发）
-
-**预期结果**：
-```
---- PASS: TestGetCredentialWithDeadline (x.xxxs)
-    with_context_test.go:xx: ✅ GetCredentialWithContext(30s timeout) 成功
-    with_context_test.go:xx: ✅ 极短 deadline 正确返回超时错误: context deadline exceeded
-```
-
-> **注意**：由于缓存机制，第二次调用可能直接返回缓存值而不触发网络请求，因此极短 deadline 测试可能不会触发超时。这是正常行为。
-
----
-
-## 十、TokenListener 场景
-
-### TC-25: TokenListener 生命周期事件
-
-**目的**：验证 TokenListener 的生命周期回调在正确时机被触发
-
-**操作步骤**：
-
-```bash
-go test -count=1 -tags integration -v -run TestTokenListener ./integration/
-```
-
-**验证内容**：
-1. 首次 `GetCredential` 成功后，触发 `OnTokenRefreshed`
-2. 回调异步执行，不阻塞主链路（2 秒内触发）
-3. 回调参数正确（`expiresAt` 在当前时间之后，`scope` 与配置一致）
-4. 成功路径下，`OnTokenRefreshFailed`/`OnDegradationEntered`/`OnDegradationExited` 不被触发
-
-**预期结果**：
-```
---- PASS: TestTokenListener (x.xxxs)
-    token_listener_test.go:xx: ✅ OnTokenRefreshed 被触发 1 次
-    token_listener_test.go:xx: ✅ expiresAt 合理: 2026-10-23 xx:xx:xx +0800 CST
-    token_listener_test.go:xx: ✅ scope = "..."
-```
-
-> **注意**：`OnTokenRefreshFailed`/`OnDegradationEntered`/`OnDegradationExited` 需要模拟失败场景，在集成测试中难以稳定触发，因此本测试只验证成功路径。失败路径的回调由单元测试覆盖。
-
----
-
-## 十一、StaleValueBehavior 场景
-
-### TC-26: StaleValueBehavior 配置解析
-
-**目的**：验证配置中的 `staleValueBehavior` 字段被正确解析和应用
-
-**操作步骤**：
-
-```bash
-go test -count=1 -tags integration -v -run TestStaleValueBehaviorConfig ./integration/
-```
-
-**验证内容**：
-1. 配置中未设置 `staleValueBehavior` 时，默认使用 `REFRESH`
-2. 显式设置 `BLOCK` 时，provider 正常工作
-3. 显式设置 `ALLOW` 时，provider 正常工作
-4. 显式设置 `REFRESH` 时，provider 正常工作
-
-**预期结果**：
-```
---- PASS: TestStaleValueBehaviorConfig (x.xxxs)
-    stale_value_behavior_test.go:xx: ✅ 配置中未设置 staleValueBehavior，将使用默认值 REFRESH
-    stale_value_behavior_test.go:xx: ✅ 默认 staleValueBehavior 下 provider 正常工作
-    stale_value_behavior_test.go:xx: ✅ BLOCK 模式下 provider 正常工作
-    stale_value_behavior_test.go:xx: ✅ ALLOW 模式下 provider 正常工作
-    stale_value_behavior_test.go:xx: ✅ REFRESH 模式下 provider 正常工作
-    stale_value_behavior_test.go:xx: ✅ 三种 staleValueBehavior 配置均能正常工作（过期行为由单元测试覆盖）
-```
-
-> **注意**：真正的过期行为测试需要服务端签发短时效 token（如 10s），在集成测试中难以稳定触发。本测试只验证配置解析和默认行为。过期行为的详细逻辑由单元测试覆盖。
-
----
-
-## 十二、未实现部署环境场景
-
-### TC-27: 未实现部署环境报错
-
-**目的**：验证配置未实现的部署环境时，SDK 正确返回 `UnsupportedClientDeployEnvironment` 错误
-
-**操作步骤**：
-
-```bash
-go test -count=1 -tags integration -v -run TestUnsupportedDeployEnvironment ./integration/
-```
-
-**验证内容**（6 个未实现的部署环境）：
-1. `COMMON`：返回 `UnsupportedClientDeployEnvironment` 错误
-2. `ALIBABA_CLOUD_ECI`：返回 `UnsupportedClientDeployEnvironment` 错误
-3. `ALIBABA_CLOUD_ACK`：返回 `UnsupportedClientDeployEnvironment` 错误
-4. `AWS_EKS`：返回 `UnsupportedClientDeployEnvironment` 错误
-5. `HUAWEI_CLOUD_ECS`：返回 `UnsupportedClientDeployEnvironment` 错误
-6. `CUSTOM`：返回 `UnsupportedClientDeployEnvironment` 错误
-
-**预期结果**：
-```
---- PASS: TestUnsupportedDeployEnvironment (x.xxxs)
-    --- PASS: TestUnsupportedDeployEnvironment/COMMON (x.xxxs)
-    --- PASS: TestUnsupportedDeployEnvironment/ALIBABA_CLOUD_ECI (x.xxxs)
-    --- PASS: TestUnsupportedDeployEnvironment/ALIBABA_CLOUD_ACK (x.xxxs)
-    --- PASS: TestUnsupportedDeployEnvironment/AWS_EKS (x.xxxs)
-    --- PASS: TestUnsupportedDeployEnvironment/HUAWEI_CLOUD_ECS (x.xxxs)
-    --- PASS: TestUnsupportedDeployEnvironment/CUSTOM (x.xxxs)
-```
-
-> **说明**：SDK 定义了 12 个部署环境枚举值，但只实现了 6 个（`COMPUTER`、`KUBERNETES`、`ALIBABA_CLOUD_ECS`、`AWS_EC2`、`GOOGLE_VM`、`AZURE_VM`）。其他 6 个未实现的部署环境在 provider 构造时会返回 `UnsupportedClientDeployEnvironment` 错误。
-
-## 十三、一键运行全部场景
-
-### 8.1 使用逐项矩阵脚本（推荐）
-
-```bash
-# 运行全部场景，输出 PASS/SKIP/FAIL 矩阵
-./scripts/run-integration-item-by-item.sh
-
-# 只运行某分组
-./scripts/run-integration-item-by-item.sh -k M2M      # 只跑 M2M 换票
-./scripts/run-integration-item-by-item.sh -k 链路      # 只跑链路场景
-./scripts/run-integration-item-by-item.sh -k 安全      # 只跑安全场景
-./scripts/run-integration-item-by-item.sh -k 负面      # 只跑负面路径
-
-# 启用浏览器/人工扫码用例
-IDAAS_IT_BROWSER=on IDAAS_IT_HUMAN_FLOW=on ./scripts/run-integration-item-by-item.sh
-```
-
-**输出示例**：
-```
-== IDaaS 集成测试逐项矩阵 ==
-
-PASS  [M2M] client_secret_basic
-PASS  [M2M] client_secret_post
-PASS  [M2M] client_secret_jwt
-SKIP  [M2M] private_key_jwt — 凭证缺失
-PASS  [M2M] pca
-SKIP  [M2M] pkcs7@ECS — 不在阿里云 ECS 上
-SKIP  [多云] pkcs7@AWS_EC2 — 不在 AWS EC2 上
-...
-合计: PASS=12 SKIP=7 FAIL=0
-```
-
-### 8.2 使用 go test 一把跑
-
-```bash
-# 全部场景
-go test -count=1 -tags integration -v ./integration/
-
-# 只编译不发包（验证可编译性）
-go test -tags integration -short ./integration/
-
-# 临时关闭
-IDAAS_IT=off go test -tags integration ./integration/
-```
-
-### 8.3 ECS 专用脚本
-
-```bash
-# 在阿里云 ECS 上运行（自动做 IMDS 探活 + 环境检查）
-./scripts/run-integration-on-ecs.sh
-
-# 仅跑特定认证方式
-./scripts/run-integration-on-ecs.sh -m client_secret_basic
-
-# 跳过 IMDS 探活
-./scripts/run-integration-on-ecs.sh -k
-
-# 先拉取最新代码
-./scripts/run-integration-on-ecs.sh -u
-```
-
----
-
-## 十四、常见问题排查
-
-### Q1: 所有用例都 SKIP
-
-**原因**：缺少 `-tags integration` 或 `IDAAS_IT=off`
-
-**解决**：
-```bash
-go test -tags integration -v ./integration/
-unset IDAAS_IT
-```
-
-### Q2: `DnsLookupFailed` / `no such host`
-
-**原因**：IDaaS 域名无法解析
-
-**排查**：
-```bash
-nslookup your-instance.example.com
-```
-
-### Q3: `invalid_client`
-
-**原因**：凭证错误或应用配置不匹配
-
-**排查**：
-1. 确认 `IDAAS_CLIENT_SECRET` / `IDAAS_PRIVATE_KEY` 正确
-2. 确认 `clientId` 与 IDaaS 控制台一致
-3. 确认 `authnMethod` 与应用配置的认证方式一致
-
-### Q4: `invalid_grant`
-
-**原因**：断言被服务端拒绝
-
-**排查**：
-1. PKCS7：确认 `applicationFederatedCredentialName` 与服务端登记一致
-2. OIDC：确认 token 的 `iss`/`aud`/`sub` 与 IDaaS 联邦凭证规则匹配
-3. Token Exchange：确认实例已开通 `token-exchange` grant 类型
-
-### Q5: 多云用例 SKIP（非对应云环境）
-
-**说明**：这是**设计行为**，不是错误。多云用例在非对应云上会自动 skip。
-
-**解决**：在对应云环境的实例上运行测试。
-
-### Q6: OIDC Token 过期
-
-**原因**：ID Token（JWT）的 `exp` 已过期
-
-**解决**：
-```bash
-# 检查 token 过期时间（解码 JWT payload）
-echo "<jwt-payload-base64>" | base64 -d | python3 -m json.tool | grep exp
-
-# 重新获取 token
-# K8s: kubectl create token <sa> --audience=<aud> --output=/tmp/sa.jwt
-# COMPUTER: 从 IdP 重新签发
-```
+run_case '^TestClientSecretPost$'
+```
+
+函数第二、三参数可省略，分别默认为 `5m` 和 `integration`；
+例如 `run_case '^TestLiveTokenRotationAcrossExpiry$' '16m'` 用于需要较长等待的场景，
+`run_case '^TestLiveKubernetesSigningKeyRotation$' '13m' 'integration,localk8s'` 同时启用 Kubernetes 标签。
+运行前仍需完成各小节的配置和开关。`-run` 是测试名称的正则匹配，`^...$` 表示只选择该名称。
+
+仅保留状态输出。`.local/credentials.env`、令牌文件和控制目录不进入 Git 或报告。
+不要对真实令牌文件执行放宽权限的操作；权限负面用例应使用独立测试文件。
+
+## 基础用例
+
+配置位于 `integration/testdata/.local/`；同名 `*.example.json` 是模板。
+
+| 用例 | 配置名（省略 `.json`） | 前置条件 |
+| --- | --- | --- |
+| `TestClientSecretBasic` / `TestClientSecretPost` / `TestClientSecretJwt` | `client_secret_basic` / `client_secret_post` / `client_secret_jwt` | `IDAAS_CLIENT_SECRET` |
+| `TestPrivateKeyJwt` | `private_key_jwt` | `IDAAS_PRIVATE_KEY`，RSA PEM 或文件路径 |
+| `TestPCA` | `pca` | 配对私钥、叶子证书和 1–5 张中间 CA 证书 |
+| `TestPkcs7` | `pkcs7` | 阿里云 ECS、IMDSv2 |
+| `TestPkcs7AwsEc2` | `pkcs7_aws_ec2` | AWS EC2、IMDSv2、RSA-2048 信任 |
+| `TestOidc` | `oidc_computer` | `OIDC_TOKEN_FILE_PATH` 或配置的文件来源 |
+| `TestOidcKubernetes` | `oidc_kubernetes` | Pod 的 SA Token 或显式文件 |
+| `TestOidcAzureVm` | `oidc_azure_vm` | 已绑定 Managed Identity 的 Azure VM |
+| `TestOidcGoogleVm` | `oidc_google_vm` | GCE VM 和可用 Service Account |
+| `TestPluginAuthn` | `client_secret_basic` | 测试进程注册回声插件，复用 Basic 链路 |
+| `TestAllAuthnMethods` | 上述配置 | 批量认证，不含插件；`-m all` 脚本另跑插件 |
+| `TestCachedCredentialIsReused` / `TestFactoryPublicApiFlow` | `client_secret_basic` | 缓存复用及工厂生命周期 |
+| `TestTokenExchange` | `client_secret_post` | 实例启用 token-exchange；可用 `IDAAS_SUBJECT_TOKEN`、`IDAAS_SUBJECT_TOKEN_TYPE`、`IDAAS_EXCHANGE_SCOPE` 覆盖 subject、类型和交换 scope |
+| `TestWrongClientSecretInvalidClient` | `client_secret_basic` | EIAM Basic 负面路径，预期 HTTP 400 / `invalid_client_credential` |
+| `TestRefreshTokenRenewal` | `client_secret_basic` | `IDAAS_REFRESH_TOKEN`；使用可续期的用户授权令牌 |
+| `TestLiveConcurrentPublicFactoryAndUA` | `client_secret_basic` | 16 个公开入口并发取票及 SDK 交付给传输的 User-Agent |
+| `TestFileOidcPermissionCheck_RealTokenFile` | `oidc_computer` | 检查权限告警；当前 Beta 为 warn-only |
+| `TestOpenBrowser_RealSubprocess_NoUserCodeLeak` | 无 | `IDAAS_IT_BROWSER=on`，可能打开真实浏览器 |
+| `TestHumanFederatedDeviceFlow_RealIdP` | `human_federated` | `IDAAS_IT_HUMAN_FLOW=on`，需人工授权 |
+
+常用补充入口：
+
+| 测试正则 | 内容 |
+| --- | --- |
+| `^TestFactoryOtherApis$` | 工厂查询 API |
+| `TestGetCredentialWithContext` / `TestGetCredentialWithDeadline` | context 取消与超时 |
+| `TestTokenListener` | 生命周期事件 |
+| `^TestStaleValueBehaviorConfig$` | 缓存策略配置 |
+
+认证用例检查 Access Token、Bearer 类型、有效期和配置请求的权限。
+JWT `alg/kid` 的解码结果不代表签名已验证。
+多 scope 隔离另需 `IDAAS_SECOND_SCOPE`：同一应用已授权且不同于默认值的完整 scope。
+
+## 缓存与凭据来源
+
+默认复用 `client_secret_basic.json`。
+
+| 用例 | 开关／配置 | 验证内容 |
+| --- | --- | --- |
+| `TestLiveCacheFailurePolicies`、`TestLiveCacheRecoveryAfterRejection` | Basic 配置 | 真实拒绝下的 STRICT/LENIENT、硬过期、退避及恢复；使用加速缓存时钟 |
+| `TestLiveRefreshWaitTimeoutAndCancellation`、`TestLiveConcurrentRefreshWithCanceledWaiters` | Basic 配置 | 共享等待及调用方取消 |
+| `TestLiveFactoryInitializationAndScopeRecovery` | 另需 `IDAAS_SECOND_SCOPE` | 初始化／新 scope 获取失败后的重试 |
+| `TestLiveTokenRotationAcrossExpiry` | `IDAAS_IT_CACHE_ROTATION=on` | 自然时间刷新及跨初始到期点交付 |
+| `TestLiveNaturalFailureAcrossExpiry` | `IDAAS_IT_NATURAL_FAILURE=STRICT` 或 `LENIENT` | 真实拒绝、自然硬过期、退避及恢复；两种模式分进程运行，超时 `30m` |
+| `TestLiveFailureBackoffErrorMetadata` | `IDAAS_IT_FAILURE_DIAGNOSTIC=on` | 固定分类诊断，使用加速时钟 |
+
+ECS 自然刷新另设 `IDAAS_IT_ROTATION_SOURCE=ecs`、`IDAAS_IT_ECS=on`，
+使用专用 `pkcs7.json`；未设置 source 时使用 Basic。
+`TestLiveTokenRotationAcrossExpiry` 要求真实重新认证，不以手工 Invalidate 替代自然刷新。
+
+### 自定义 OIDC
+
+`TestLiveCustomOIDCSourceAndRejections`、`TestLiveOIDCFileReplacement`、
+`TestLiveOIDCExplicitKubernetesFile` 需要：
+
+- `IDAAS_IT_CUSTOM_OIDC=on` 和 `.local/oidc_live.json`。
+- 专用静态 JWKS 信任；`IDAAS_IT_OIDC_SIGNING_KEY` 指向仓库外权限 `0600` 的签名私钥。
+- `IDAAS_IT_OIDC_ISSUER`、`IDAAS_IT_OIDC_AUDIENCE`、`IDAAS_IT_OIDC_SUBJECT`；
+  subject 同时用作测试 JWKS 的 kid。
+- 配置中的 Token 文件必须专供测试，文件替换用例会改写它。
+
+用例检查合法签名及过期、错误 audience/subject、篡改签名的拒绝。
+显式 Kubernetes 文件来源测试不等于真实集群 SA Token 验收。
+
+### RSA 私钥轮换
+
+`TestLiveRSAKeyFileRotation` 需 `IDAAS_IT_RSA_ROTATION=on`、`private_key_jwt.json`
+和全新的 `IDAAS_ROTATION_CONTROL_DIR`（权限 `0700`）。先将旧测试私钥放入
+`active-rsa.key.pem`（`0600`），并让配置指定的私钥环境变量指向该文件。
+测试进程与管理协调器按以下顺序握手，协调器仅操作专用测试公钥：
+
+1. 启动测试，等待测试写出 `initial.ready`，确认旧钥已完成初始认证。
+2. 协调器登记新公钥、禁用旧钥，回读确认后写入 `disabled.ready`（`0600`）。
+3. 测试重新使用旧钥认证并检查拒绝结果，再写出 `old-checked.ready`。
+4. 协调器收到该信号后，原子替换 `active-rsa.key.pem` 为新钥，写入 `swapped.ready`（`0600`）。
+5. 测试验证同一 Provider 使用新钥认证和缓存成功后写出 `complete.ready`。
+   协调器等待测试结束并记录结果，在 finally 中恢复原测试钥状态；失败或超时也必须恢复。
+
+旧钥仍被接受时保留 FAIL，不能用新钥认证成功覆盖。
+`TestLiveRSAKeyDisablePropagation` 使用 `IDAAS_IT_RSA_PROPAGATION=on` 和同一协议，
+每 5 秒观察一次，最多 8 分钟；传播时延不替代“立即拒绝”断言。
+
+## HUMAN 授权与刷新
+
+`TestLiveHumanDeviceAuthorizationAndRefresh` 需 `IDAAS_IT_LIVE_HUMAN=on` 和
+`IDAAS_IT_HUMAN_CONTROL_DIR`。控制目录每轮新建，位于仓库外、权限 `0700`；
+其中提示和缓存文件使用 `0600`。
 
-### Q7: JWT header `alg` 不符合预期
-
-**说明**：`alg` 反映实际签名路径：
-- `client_secret_jwt` -> 期望 `HS256`
-- `private_key_jwt` -> 期望 `RS256` 或 `ES256`（取决于私钥类型）
-- `pca` -> 期望 `RS256` 或 `ES256`
-
-若不符合预期，检查配置的 `authnMethod` 和凭证类型是否匹配。
-
-### Q8: `TestTokenExchange` 报 `invalid_grant`
-
-**原因**：实例未开通 token-exchange
-
-**解决**：IDaaS 控制台 -> 应用管理 -> 授权类型 -> 添加 `urn:ietf:params:oauth:grant-type:token-exchange`
-
-### Q9: 错误信息中包含 `requestId`
-
-**说明**：`describeError` 会提取服务端返回的 `requestId`，可用于：
-1. 提工单时附上
-2. 在服务端日志中定位具体请求
-
----
-
-## 附录
-
-### 附录 A：配置文件字段速查
-
-| 字段 | 类型 | 必填 | 说明 |
-|------|------|------|------|------|
-| `idaasInstanceId` | string | 是 | IDaaS 实例 ID |
-| `clientId` | string | 是 | 应用客户端 ID |
-| `issuer` | string | 是 | OAuth2 Issuer URL |
-| `tokenEndpoint` | string | 是 | Token 端点 URL（必须 https） |
-| `scope` | string | 推荐 | 授权范围（格式：`audience\|permission`） |
-| `deviceAuthorizationEndpoint` | string | HUMAN 必填 | Device Code 端点 |
-| `httpConfiguration.connectTimeout` | int | - | 连接超时（ms），默认 5000 |
-| `httpConfiguration.readTimeout` | int | - | 读取超时（ms），默认 10000 |
-| `httpConfiguration.unsafeIgnoreSslCert` | bool | - | 跳过 TLS 证书校验（仅限调试） |
-| `authnConfiguration.identityType` | string | 是 | `CLIENT` 或 `HUMAN` |
-| `authnConfiguration.authnMethod` | string | 是 | 认证方式枚举 |
-| `authnConfiguration.clientSecretEnvVarName` | string | secret 方式必填 | client_secret 环境变量名 |
-| `authnConfiguration.privateKeyEnvVarName` | string | 私钥方式必填 | 私钥环境变量名 |
-| `authnConfiguration.applicationFederatedCredentialName` | string | 联邦认证必填 | 联邦凭证名称 |
-| `authnConfiguration.clientDeployEnvironment` | string | 联邦认证必填 | 部署环境枚举 |
-| `authnConfiguration.pluginName` | string | PLUGIN 必填 | 插件注册名 |
-| `authnConfiguration.oidcTokenFilePath` | string | OIDC COMPUTER 推荐 | ID Token 文件路径 |
-| `authnConfiguration.oidcTokenFilePathEnvVarName` | string | OIDC COMPUTER 可选 | ID Token 路径的环境变量名 |
-| `authnConfiguration.clientX509Certificate` | string | PCA 必填 | 客户端叶子证书 PEM |
-| `authnConfiguration.x509CertChains` | string | PCA 可选 | 中间 CA 证书链 PEM |
-
-### 附录 B：认证方式枚举
-
-| authnMethod | 说明 | 所需凭证 |
-|-------------|------|----------|
-| `CLIENT_SECRET_BASIC` | HTTP Basic Auth | `IDAAS_CLIENT_SECRET` |
-| `CLIENT_SECRET_POST` | POST body 传 secret | `IDAAS_CLIENT_SECRET` |
-| `CLIENT_SECRET_JWT` | HS256 签名 JWT 断言 | `IDAAS_CLIENT_SECRET` |
-| `PRIVATE_KEY_JWT` | RS256/ES256 签名 JWT 断言 | `IDAAS_PRIVATE_KEY` |
-| `PCA` | X.509 客户端证书 | `IDAAS_PRIVATE_KEY` + 证书 |
-| `PKCS7` | 实例身份文档 PKCS7 签名 | 云实例元数据服务 |
-| `OIDC` | OIDC ID Token 断言 | ID Token 文件 / 云元数据 |
-| `PLUGIN` | 自定义插件 | 进程内注册 |
-
-### 附录 C：部署环境枚举
-
-| clientDeployEnvironment | 说明 | 运行环境要求 |
-|-------------------------|------|--------------|
-| `ALIBABA_CLOUD_ECS` | 阿里云 ECS | 阿里云 ECS 实例 |
-| `AWS_EC2` | AWS EC2 | AWS EC2 实例 |
-| `KUBERNETES` | Kubernetes | 集群内 Pod |
-| `GOOGLE_VM` | Google Cloud VM | GCE VM |
-| `AZURE_VM` | Azure VM | Azure VM + MI |
-| `COMPUTER` | 本地开发 | 任意机器 + ID Token 文件 |
-
-### 附录 D：环境变量速查
-
-| 环境变量 | 用途 | 对应用例 |
-|----------|------|----------|
-| `IDAAS_CLIENT_SECRET` | client_secret 凭证 | TC-01/02/03/12 |
-| `IDAAS_PRIVATE_KEY` | 私钥（PEM 原文或文件路径） | TC-04/05 |
-| `IDAAS_REFRESH_TOKEN` | refresh_token 续期 | TC-17 |
-| `IDAAS_SUBJECT_TOKEN` | Token Exchange 的 subject token | TC-15 |
-| `IDAAS_SUBJECT_TOKEN_TYPE` | subject_token 类型 | TC-15 |
-| `IDAAS_EXCHANGE_SCOPE` | Token Exchange 目标 scope | TC-15 |
-| `OIDC_TOKEN_FILE_PATH` | OIDC ID Token 文件路径 | TC-08/09/19 |
-| `IDAAS_IT` | 集成测试总开关（off=跳过） | 全部 |
-| `IDAAS_IT_BROWSER` | 启用浏览器用例（on=弹浏览器） | TC-20 |
-| `IDAAS_IT_HUMAN_FLOW` | 启用 Human Device Flow（on=阻塞扫码） | TC-21 |
+复用 Basic 配置的实例、应用和端点，但不使用客户端密钥。
+应用须允许公开客户端并启用 device_code、refresh_token；默认 scope 为 `openid offline_access`。
+URI／短码通过 `interactive-prompt.json` 交给宿主安全展示，SDK 不自动打开浏览器。
+服务端不签发 Refresh Token 时，刷新子用例跳过，不计为刷新成功。
+
+- `IDAAS_IT_HUMAN_NATURAL=on`：自然等待初始 Access Token 到期，验证提前续期、磁盘更新及新 Provider 复用。
+  要求初始剩余有效期 1–10 分钟，使用 `12m` 超时。
+- `TestLiveHumanInvalidGrantFallback`：另设 `IDAAS_IT_EXPECT_INVALID_GRANT_FALLBACK=on`
+  和 `IDAAS_IT_HUMAN_REPLAY_SOURCE`。源文件须为权限 `0600`、身份和端点匹配、Access Token
+  已自然过期的历史缓存。先确认旧 Refresh Token 真实返回 HTTP 400 / `invalid_grant`，
+  再复制原字节到新控制目录；不改原文件。随机非法字符串不能替代这一前置条件。
+
+## 信任材料与 PCA
+
+`TestLiveTrustRotationAndRetirement` 需 `IDAAS_IT_TRUST_ROTATION=on`，
+`IDAAS_IT_TRUST_CONTROL_DIR` 指向仓库外 `0700` 目录，包含 STRICT 配置
+`config-a.json`、`config-b.json`；私钥通过各配置的环境变量提供文件路径。
+
+协调器只修改新建的专用信任源：A → A+B → B。每轮使用全新控制目录，按以下顺序操作：
+
+| 阶段 | 测试进程 | 管理协调器 |
+| --- | --- | --- |
+| 初始 A | A 认证成功后写 `initial.ready` | 等待该文件后，加入 B 并保留 A；回读确认后写 `overlap.ready` |
+| 重叠 A+B | 使用 B 初始化并确认 A 仍能认证，写 `new.ready` | 等待该文件后才移除 A；回读确认后写 `retired.ready` |
+| 仅 B | 检查 A 的 OAuth 拒绝及同一 B Provider 的自然刷新 | 等待测试结束，记录结果并在 finally 中恢复专用信任源 |
+
+所有阶段文件使用 `0600`。B 初始凭证剩余有效期须为 1–10 分钟，以覆盖完整自然刷新；
+外层测试使用 `16m` 超时。不能提前创建 `overlap.ready` 或 `retired.ready` 跳过对应屏障。
+PCA 叶子证书配置变更需要 Reset／重新初始化，不支持据此推断证书热加载或 CRL／OCSP。
+CRL（证书吊销列表）和 OCSP（在线证书状态协议）用于查询证书吊销状态，不包含在此轮换用例的验证范围内。
+`TestLiveTrustRotationDiagnostics` 另需 `IDAAS_IT_TRUST_DIAGNOSTIC=on`，仅作诊断。
+
+`TestLivePCARequiredChainAndClientUsage` 需 `IDAAS_IT_PCA_PROFILE=on`、
+`IDAAS_IT_PCA_PROFILE_DIR`。目录中的 `0600` `profiles.json` 映射
+`positive`、`no-intermediate`、`no-client-auth-usage` 到各自 `configFile`／`keyFile`。
+正向材料须有根 CA、中间 CA、叶子证书及配对私钥；负向材料分别只移除中间 CA 或 ClientAuth EKU，
+预期 HTTP 400 / `invalid_client_x509_chain` 或 `invalid_client_x509`。
+叶子证书代表应用，中间 CA 将其连接到受信任根 CA；ClientAuth EKU 是证书中声明允许客户端认证的扩展用途。
+
+## Kubernetes 专项
+
+这些用例需要 `integration,localk8s` 标签和专用隔离集群。每轮使用全新控制目录（`0700`），
+配置、JWT、kubeconfig 和确认文件 `0600`；不得使用业务集群签名钥或公开 API Server。
+
+### 绑定对象删除
+
+`TestLiveKubernetesBoundObjectRevocationBoundary` 需 `IDAAS_IT_K8S_REVOCATION=on`、
+`IDAAS_IT_K8S_REVOCATION_DIR`，包含 `pod.json`、`service-account.json` 两份 STRICT 配置。
+
+协调器创建独立 namespace、SA 和未调度绑定 Pod，用 TokenRequest 签发 600 秒 JWT。
+先确认 TokenReview 和 IDaaS 均接受，再分别删除绑定 Pod／SA。
+TokenReview 拒绝后写入 `pod.review-rejected`／`service-account.review-rejected`。
+
+SDK 保持同一 Provider，Invalidate 后使用同一未过期 JWT 重新认证。
+当前静态 JWKS 信任仍可能接受它；这不代表支持 Kubernetes 绑定对象的即时撤销。
+
+### 实际签名钥轮换
+
+`TestLiveKubernetesSigningKeyRotation` 需 `IDAAS_IT_K8S_KEY_ROTATION=on`、
+`IDAAS_IT_K8S_KEY_ROTATION_DIR`，超时 `13m`。
+
+控制目录包含：
+
+- `client.json`：STRICT Kubernetes OIDC 配置，真实 HTTPS IDaaS、专用联邦凭证，来源为 `active.jwt`。
+- `source-proof.json`：预期 `issuer`、`audience`、`subject`。
+- `key-a.pub.pem`、`key-b.pub.pem`：独立验签公钥；私钥仅交给专用 API Server。
+- `a.jwt`：初始由 A 签名的 TokenRequest 令牌。
+- `b.jwt`、`b-fresh.jwt`：在下述对应阶段签发并写入；与 A 使用同一集群、SA、issuer 和 audience，
+  但 kid 不同，后两者均由 B 签名。
+
+协调器按以下阶段操作：
+
+1. 等待测试写出 `initial.ready`，确认 A 已认证并命中缓存，再将集群验证钥改为 A+B、签名钥切为 B。
+   签发并写入 `b.jwt`，核对 JWKS kid 和 TokenReview；专用 IDaaS 静态 JWKS 更新为 A+B，
+   回读并独立确认两者可认证后写 `overlap.ready`。
+2. 等待测试写出 `new.ready`，确认同一 Provider 已使用 B 认证，再从集群和 IDaaS 信任中移除 A。
+   TokenReview 拒绝未过期 A、接受 B，再签发 `b-fresh.jwt`。
+   确认 A 返回 HTTP 400 / `invalid_client_assertion`、B 成功后写 `retired.ready`。
+3. 同一 Provider 检查换钥、旧 A 拒绝、恢复 B、缓存及自然刷新跨过期。
+   恢复后的 B 凭证剩余有效期须为 1–6 分钟，才能在用例预算内完成自然刷新验证。
+
+API Server 必须使用独立数据目录、端口和回环监听。
+启动前检查路径，备份默认 k3s 管理配置及链接；每次重启后恢复原入口，
+通过显式 kubeconfig 检查两个控制面，结束后核对原集群健康并停止专用控制面。
+此用例使用管理更新的静态 JWKS；动态获取验证见下一节。
+
+## 动态 JWKS
+
+`TestLiveDynamicJWKSOIDCAuthentication` 需 `IDAAS_IT_DYNAMIC_JWKS=on`，
+`IDAAS_IT_DYNAMIC_JWKS_DIR` 包含 `uri.json`、`issuer.json` 两份独立 STRICT 配置。
+
+协调器登记专用 `dynamic_from_jwks_uri`／`dynamic_from_issuer` 信任，回读模式和公开签名钥，
+提供新鲜且签名、issuer/audience/subject 均符合配置的 JWT 文件。
+用例检查取票、缓存和篡改签名后的 `invalid_client_assertion`。
+创建信任时无法取得 JWKS 属管理／网络失败，不记为 SDK 测试通过，也不关闭 TLS。
+
+`TestLiveDynamicJWKSUnknownKeyRecovery` 需 `IDAAS_IT_DYNAMIC_RECOVERY=on`，
+`IDAAS_IT_DYNAMIC_RECOVERY_DIR` 指向本轮新建的 `0700` 控制目录，
+包含 `uri.json`、`issuer.json`、`unknown.jwt`、`recovery.jwt`（均为 `0600`）。
+负向 JWT 必须用不在信任 JWKS 中的钥签发，而非只改合法签名字段。
+
+每种模式在同一 Provider 上检查初始认证、两次 HTTP 400 / `invalid_client_assertion`、
+恢复合法来源后的认证及缓存。每次拒绝后测试写出
+`<mode>-<first|cooldown>.rejected.ready`（`mode` 为 `uri` 或 `issuer`），
+协调器等待该文件后只读核对 `JwksLastObtainedTime`，再写对应的
+`<mode>-<first|cooldown>.checked`（`0600`），测试才继续下一次请求。
+例如收到 `uri-first.rejected.ready` 后完成回读，再创建 `uri-first.checked`；不要提前创建确认文件。
+首次未知 kid 后时间应增加，紧接的第二次不变。各语言复测需协调同一专用信任源的使用时间。
+此用例不覆盖完整冷却时长或 JWKS 网络失败恢复。
+
+## 本地协议与系统测试
+
+本地测试使用合成凭据，其结果与真实云验收分别记录。
+
+| 入口 | 条件／范围 |
+| --- | --- |
+| `TestLocalProtocol` 前缀 | `IDAAS_IT_LOCAL_PROTOCOL=on`；回环 HTTP、文件、自然时钟下的刷新、设备轮询、失败策略和文件权限 |
+| `TestLocalFactoryLifecycleResourceSoak` | `IDAAS_IT_SOAK_SECONDS=30..28800`；100 次 Init/Reset 后 16 个并发读取者；例如 600 秒配 `13m` 超时 |
+| `TestLoopbackHTTPSProxyCredentialIsolation` | `http` 包；回环 CONNECT 代理及测试 CA，不代表企业代理验收 |
+| `TestOpenBrowserRealChildIsReapedWithoutLoggingCode` | `util` 包；受控子进程，不打开桌面浏览器 |
+| `TestLiveDesktopBrowserLaunch` | `IDAAS_IT_DESKTOP_BROWSER=on`；真实 opener 启动／回收，不确认页面渲染或 MFA |
+| `TestLiveDNSFailureAndPublicEndpointRecovery` | `IDAAS_IT_REAL_DNS=on`；不发凭据，检查 NXDOMAIN 分类及公开 JWKS HTTPS 恢复 |
+
+ECS `live_ecs_test.go` 检查真实认证；`live_ecs_metadata_test.go` 只检查元数据格式，
+`live_ecs_diagnostic_test.go` 只作分类诊断。后两者不替代真实 Token 认证。
+本地 Kubernetes 环境、权限限制和清理步骤见[实验指南](../integration/local-kubernetes/README.md)。

@@ -13,7 +13,6 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
 	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
 	"github.com/cloud-idaas/idaas-go-core-sdk/http"
-	"github.com/cloud-idaas/idaas-go-core-sdk/util"
 )
 
 // AlibabaCloudEcsAttestedDocumentProvider 阿里云 ECS PKCS7 attested document 提供者
@@ -94,11 +93,10 @@ func (p *AlibabaCloudEcsAttestedDocumentProvider) GetAttestedDocumentWithContext
 		return "", err
 	}
 	if !docResp.IsSuccess() {
-		return "", errors.NewHttpError(
+		return "", metadataResponseError(
 			constants.ClientError,
-			fmt.Sprintf("Failed to fetch ECS PKCS7 attested document (HTTP %d): %s", docResp.StatusCode, util.TruncateForError(docResp.Body, 512)),
-			docResp.StatusCode,
-			nil,
+			"Failed to fetch ECS PKCS7 attested document",
+			docResp,
 		)
 	}
 	return string(docResp.Body), nil
@@ -117,11 +115,10 @@ func (p *AlibabaCloudEcsAttestedDocumentProvider) fetchMetadataToken(ctx context
 		return "", err
 	}
 	if !tokenResp.IsSuccess() {
-		return "", errors.NewHttpError(
+		return "", metadataResponseError(
 			constants.ClientError,
-			fmt.Sprintf("Failed to fetch ECS IMDSv2 metadata token (HTTP %d): %s", tokenResp.StatusCode, util.TruncateForError(tokenResp.Body, 512)),
-			tokenResp.StatusCode,
-			nil,
+			"Failed to fetch ECS IMDSv2 metadata token",
+			tokenResp,
 		)
 	}
 	return string(tokenResp.Body), nil

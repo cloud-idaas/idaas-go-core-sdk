@@ -32,7 +32,7 @@ func (c *scopeCapturingHttpClient) ExecuteContext(_ context.Context, req *domain
 	c.mu.Unlock()
 	return &domain.HttpResponse{
 		StatusCode: 200,
-		Body:       []byte(`{"access_token":"at","token_type":"Bearer","expires_in":3600}`),
+		Body:       []byte(`{"issued_token_type":"urn:ietf:params:oauth:token-type:access_token","access_token":"at","token_type":"Bearer","expires_in":3600}`),
 	}, nil
 }
 
@@ -48,6 +48,7 @@ func (c *scopeCapturingHttpClient) Post(string, map[string]string, interface{}) 
 // ByScope 返回的 provider 必须向 token endpoint 请求调用方传入的 scope，而不是配置里的默认 scope。
 func TestGetIDaaSCredentialProviderByScope_SendsRequestedScope(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 	os.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "test_secret")
 	defer os.Unsetenv("CLOUD_IDAAS_CLIENT_SECRET")

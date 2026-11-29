@@ -54,6 +54,8 @@ func PrintUserCode(verificationURI, userCode string) {
 //
 // 失败时返回错误，并把 stderr 内容写入 log 以便排查（cmd.Start 默认
 // 只会返回 "exec: xxx: executable file not found"，丢失了真正的 stderr 上下文）。
+// 启动成功后异步回收子进程，不等待浏览器关闭；启动后的退出状态不通过
+// 此返回值报告，子进程输出也不会写入 SDK 日志。
 func OpenBrowser(rawURL string) error {
 	// 空 URL 直接拒绝,避免把空串交给 shell 造成歧义。
 	if rawURL == "" {
@@ -102,5 +104,9 @@ func OpenBrowser(rawURL string) error {
 		}
 		return fmt.Errorf("failed to open browser for %s: %w", redactedURL, err)
 	}
+	// Reap the opener and release exec's stderr-copy resources without blocking
+	// the caller. Child output may contain the verification URI/user_code, so it
+	// must not be logged even when the opener exits unsuccessfully.
+	go func() { _ = cmd.Wait() }()
 	return nil
 }

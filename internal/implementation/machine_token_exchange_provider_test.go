@@ -110,6 +110,7 @@ func TestExchangeTokenWithContext_DefaultSubjectTokenType(t *testing.T) {
 			resp := credential.IDaaSTokenResponse{}
 			resp.AccessToken = testTokenValue
 			resp.TokenType = "Bearer"
+			resp.IssuedTokenType = "urn:ietf:params:oauth:token-type:access_token"
 			resp.ExpiresIn = 3600
 			b, _ := json.Marshal(&resp)
 			return &domain.HttpResponse{StatusCode: 200, Body: b}, nil

@@ -54,8 +54,8 @@ func TestBuildClientAuthentication_ClientSecretBasic(t *testing.T) {
 	if !ok || !strings.HasPrefix(v, "Basic ") {
 		t.Errorf("expected 'Basic <b64>' header, got %q", v)
 	}
-	if v := auth.Form.Get("client_id"); v != "client-1" {
-		t.Errorf("expected client_id in form, got %q", v)
+	if v := auth.Form.Get("client_id"); v != "" {
+		t.Errorf("Basic must carry credentials only in Authorization, got %q", v)
 	}
 }
 

@@ -29,6 +29,7 @@ func validTestConfig() *config.IDaaSClientConfig {
 // 已初始化时再次 Initialize 应返回 nil,不重建 provider 缓存。
 func TestFactory_IdempotentInit(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	f := GetInstance()
@@ -51,6 +52,7 @@ func TestFactory_IdempotentInit(t *testing.T) {
 // TestFactory_Reset 验证 Reset 清除状态后可重新初始化。
 func TestFactory_Reset(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	f := GetInstance()
@@ -64,6 +66,7 @@ func TestFactory_Reset(t *testing.T) {
 	}
 
 	f.Reset()
+	prepareFactoryTest(t)
 	if f.IsInitialized() {
 		t.Error("should not be initialized after Reset")
 	}
@@ -77,6 +80,7 @@ func TestFactory_Reset(t *testing.T) {
 // TestFactory_NotInitializedReturnsError 验证未初始化时获取 provider 返回错误。
 func TestFactory_NotInitializedReturnsError(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	f := GetInstance()
@@ -90,6 +94,7 @@ func TestFactory_NotInitializedReturnsError(t *testing.T) {
 // 同一 scope 下 CLIENT 和 HUMAN 的缓存键不同。
 func TestFactory_BuildCacheKey(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	f := GetInstance()
@@ -116,6 +121,7 @@ func TestFactory_BuildCacheKey(t *testing.T) {
 // 使用 HumanAuthenticateClientId 而非 ClientId。
 func TestFactory_BuildCacheKey_HumanUsesHumanClientId(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	f := GetInstance()
@@ -144,6 +150,7 @@ func TestFactory_BuildCacheKey_HumanUsesHumanClientId(t *testing.T) {
 // TestFactory_GetConfig_AfterInit 验证 GetConfig 返回已冻结的配置快照。
 func TestFactory_GetConfig_AfterInit(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	f := GetInstance()
@@ -164,6 +171,7 @@ func TestFactory_GetConfig_AfterInit(t *testing.T) {
 // TestFactory_GetIDaaSInstanceId 验证 GetIDaaSInstanceId 包级函数。
 func TestFactory_GetIDaaSInstanceId(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()
@@ -178,6 +186,7 @@ func TestFactory_GetIDaaSInstanceId(t *testing.T) {
 // TestFactory_GetClientId 验证 GetClientId 包级函数。
 func TestFactory_GetClientId(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()
@@ -192,6 +201,7 @@ func TestFactory_GetClientId(t *testing.T) {
 // TestFactory_GetEndpoints 验证 GetDeveloperApiEndpoint / GetOpenApiEndpoint。
 func TestFactory_GetEndpoints(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()
@@ -212,6 +222,7 @@ func TestFactory_GetEndpoints(t *testing.T) {
 // TestFactory_GetHttpConfig 验证 GetHttpConfig 返回深拷贝。
 func TestFactory_GetHttpConfig(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()
@@ -242,9 +253,11 @@ func TestFactory_GetHttpConfig(t *testing.T) {
 // TestFactory_NormalizeEndpoints 验证 http:// 被提升为 https://。
 func TestFactory_NormalizeEndpoints(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := &config.IDaaSClientConfig{
+		Scope:          "api://test.example.com|read",
 		ClientId:       "cid",
 		InstanceId:     "iid",
 		IssuerEndpoint: "http://test.example.com/oauth2",
@@ -279,6 +292,7 @@ func TestFactory_NormalizeEndpoints(t *testing.T) {
 // 本用例锁定跨 SDK 对齐后的行为：Init 成功且 getter 返回补全后的 https:// 形态。
 func TestFactory_NormalizeEndpoints_BareHost(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()
@@ -300,6 +314,7 @@ func TestFactory_NormalizeEndpoints_BareHost(t *testing.T) {
 // TestFactory_NormalizeEndpoints_HttpsUnchanged 验证已是 https 的端点不被修改。
 func TestFactory_NormalizeEndpoints_HttpsUnchanged(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()

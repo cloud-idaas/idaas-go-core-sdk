@@ -41,8 +41,13 @@ func LoadPrivateKeyMaterial(raw string) ([]byte, error) {
 	if data, err := ReadFile(trimmed); err == nil {
 		return data, nil
 	} else if !os.IsNotExist(err) {
-		// 文件存在但读取失败（权限等），直接抛出读取错误
-		return nil, fmt.Errorf("failed to read private key file %q: %w", trimmed, err)
+		// Invalid key material may be mistaken for a path. Retain only the
+		// filesystem error classification, never the input or PathError.Path.
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			return nil, fmt.Errorf("failed to read private key file: %w", pathErr.Err)
+		}
+		return nil, errors.New("failed to read private key file")
 	}
 
 	return nil, fmt.Errorf(

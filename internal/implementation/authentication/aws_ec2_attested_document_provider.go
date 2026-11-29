@@ -2,7 +2,6 @@ package authentication
 
 import (
 	"context"
-	"fmt"
 	"strconv"
 	"strings"
 
@@ -11,14 +10,13 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
 	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
 	"github.com/cloud-idaas/idaas-go-core-sdk/http"
-	"github.com/cloud-idaas/idaas-go-core-sdk/util"
 )
 
 // AwsEc2AttestedDocumentProvider AWS EC2 PKCS7 attested document 提供者
 //
-// 通过 IMDSv2 协议从 EC2 元数据服务获取 PKCS7 签名：
+// 通过 IMDSv2 协议从 EC2 元数据服务获取 SHA256/RSA-2048 签名（PKCS7 封装）：
 // 1. PUT http://169.254.169.254/latest/api/token （携带 X-aws-ec2-metadata-token-ttl-seconds 头）获取 metadata token
-// 2. GET http://169.254.169.254/latest/dynamic/instance-identity/pkcs7 获取 PKCS7 签名（多行 Base64）
+// 2. GET http://169.254.169.254/latest/dynamic/instance-identity/rsa2048 获取签名（多行 Base64）
 //
 // 注意：IMDS 返回的 PKCS7 是多行 Base64（每行约 76 字符），必须去除所有换行和空格合并为单行，
 // 否则 IDaaS 服务端 Base64 解码时会报 "Illegal base64 character 20" 错误。
@@ -87,17 +85,16 @@ func (p *AwsEc2AttestedDocumentProvider) fetchMetadataToken(ctx context.Context)
 	if err != nil {
 		return "", errors.NewHttpError(
 			"Ec2MetadataTokenError",
-			"Failed to fetch EC2 IMDSv2 metadata token: "+err.Error(),
+			"Failed to fetch EC2 IMDSv2 metadata token",
 			0,
 			err,
 		)
 	}
 	if !resp.IsSuccess() {
-		return "", errors.NewHttpError(
+		return "", metadataResponseError(
 			"Ec2MetadataTokenError",
-			fmt.Sprintf("Failed to fetch EC2 IMDSv2 metadata token (HTTP %d): %s", resp.StatusCode, util.TruncateForError(resp.Body, 512)),
-			resp.StatusCode,
-			nil,
+			"Failed to fetch EC2 IMDSv2 metadata token",
+			resp,
 		)
 	}
 	return string(resp.Body), nil
@@ -115,17 +112,16 @@ func (p *AwsEc2AttestedDocumentProvider) fetchPkcs7(ctx context.Context, metadat
 	if err != nil {
 		return "", errors.NewHttpError(
 			"Ec2MetadataError",
-			"Failed to fetch EC2 PKCS7 signature: "+err.Error(),
+			"Failed to fetch EC2 PKCS7 signature",
 			0,
 			err,
 		)
 	}
 	if !resp.IsSuccess() {
-		return "", errors.NewHttpError(
+		return "", metadataResponseError(
 			"Ec2MetadataError",
-			fmt.Sprintf("Failed to fetch EC2 PKCS7 signature (HTTP %d): %s", resp.StatusCode, util.TruncateForError(resp.Body, 512)),
-			resp.StatusCode,
-			nil,
+			"Failed to fetch EC2 PKCS7 signature",
+			resp,
 		)
 	}
 	return string(resp.Body), nil

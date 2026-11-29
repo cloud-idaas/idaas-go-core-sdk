@@ -15,7 +15,7 @@ import (
 
 // StaticX509AssertionProvider PrivateCA X509 证书认证提供者（PCA）
 //
-// 阿里云 IDaaS 私有协议：client_assertion 为用 PEM 私钥签发的 RS256 / ES256 JWT；
+// 阿里云 IDaaS 私有协议：client_assertion 为用 PEM 私钥签发的 RS256 / ES256 / ES384 / ES512 JWT；
 // 同时提交 client_x509（叶子证书）、client_x509_chain（中间证书链）、
 // application_federated_credential_name 用于服务端定位联邦凭证并验链。
 //
@@ -105,7 +105,7 @@ func (p *StaticX509AssertionProvider) createAssertion() (string, error) {
 	case *rsa.PrivateKey:
 		return util.SignJwtRS256(claims, key)
 	case *ecdsa.PrivateKey:
-		return util.SignJwtES256(claims, key)
+		return util.SignJwtECDSA(claims, key)
 	default:
 		return "", errors.NewConfigError(
 			"UnsupportedPrivateKeyType",

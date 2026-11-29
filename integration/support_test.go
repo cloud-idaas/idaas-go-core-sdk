@@ -269,7 +269,7 @@ func azureImdsProbeUrl() string {
 // azureImdsReachable 探测 Azure IMDS Managed Identity token 是否真实可得（要求 200）。
 func azureImdsReachable() bool {
 	client := &nethttp.Client{Timeout: metadataProbeTimeout}
-	req, err := nethttp.NewRequest(nethttp.MethodGet, azureImdsProbeUrl(), nil)
+	req, err := nethttp.NewRequest(nethttp.MethodGet, azureImdsProbeUrl(), nethttp.NoBody)
 	if err != nil {
 		return false
 	}
@@ -401,14 +401,14 @@ func scrubSecrets(s string) string {
 	return longOpaqueRe.ReplaceAllString(s, "<opaque>")
 }
 
-func truncate(s string, max int) string {
-	if len(s) <= max {
+func truncate(s string, limit int) string {
+	if len(s) <= limit {
 		return s
 	}
-	return s[:max] + fmt.Sprintf("...(共 %d 字节，已截断)", len(s))
+	return s[:limit] + fmt.Sprintf("...(共 %d 字节，已截断)", len(s))
 }
 
-// assertCredential 校验返回凭证的基本字段，并打印 JWT 头部（alg/kid 能反映实际走的签名路径）
+// assertCredential 校验返回凭证的基本字段，并打印 Access Token 的 JWT 头部供诊断；不验证签名。
 func assertCredential(t *testing.T, cred credential.IDaaSCredential, wantScopeContains string) {
 	t.Helper()
 
@@ -421,8 +421,8 @@ func assertCredential(t *testing.T, cred credential.IDaaSCredential, wantScopeCo
 	if cred.GetExpiresIn() <= 0 {
 		t.Errorf("ExpiresIn 无效: %d", cred.GetExpiresIn())
 	}
-	if wantScopeContains != "" && !strings.Contains(cred.GetScope(), wantScopeContains) {
-		t.Errorf("Scope = %q, 期望包含 %q", cred.GetScope(), wantScopeContains)
+	if !grantedScopeMatches(wantScopeContains, cred.GetScope()) {
+		t.Errorf("Scope = %q, 未满足请求权限 %q", cred.GetScope(), wantScopeContains)
 	}
 
 	t.Logf("✅ 获取成功 token=%s... type=%s expires_in=%ds scope=%s",
@@ -430,6 +430,37 @@ func assertCredential(t *testing.T, cred credential.IDaaSCredential, wantScopeCo
 	if header := jwtHeader(t, cred.GetAccessToken()); header != "" {
 		t.Logf("   JWT header: %s", header)
 	}
+}
+
+// EIAM expands audience|.all into permission names in the response. Explicit
+// permissions must all be present; .all expansion is defined by the server and
+// can only be checked for a nonempty result here, not authorization completeness.
+func grantedScopeMatches(requested, granted string) bool {
+	for _, item := range strings.Fields(requested) {
+		parts := strings.SplitN(item, "|", 2)
+		permission, audience := parts[0], ""
+		if len(parts) == 2 {
+			audience, permission = parts[0], parts[1]
+		}
+		matched := false
+		for _, value := range strings.Fields(granted) {
+			actual := strings.SplitN(value, "|", 2)
+			if len(actual) == 2 {
+				if audience != "" && actual[0] != audience {
+					continue
+				}
+				value = actual[1]
+			}
+			if permission == ".all" || permission == value {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
 }
 
 // preview 屏蔽中间内容，避免日志里出现完整令牌

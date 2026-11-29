@@ -18,6 +18,11 @@ func NewConfigValidator() *ConfigValidator {
 }
 
 func (v *ConfigValidator) Validate(config *IDaaSClientConfig) error {
+	return v.ValidateWithSources(config, false, false)
+}
+
+// ValidateWithSources validates only the selected credential source.
+func (v *ConfigValidator) ValidateWithSources(config *IDaaSClientConfig, customOIDC, customPKCS7 bool) error {
 	// Validate 是导出方法，可能被宿主直接调用；nil 输入必须返回错误而不是 panic。
 	if config == nil {
 		return errors.NewConfigError(constants.ClientConfigurationNotFound, "client configuration is nil", nil)
@@ -70,12 +75,13 @@ func (v *ConfigValidator) Validate(config *IDaaSClientConfig) error {
 	}
 
 	// 验证 scope 格式 (ValidateScope 接入校验链)
-	// scope 为空时表示使用默认 scope，是合法值，跳过校验。
-	// 仅在调用方显式提供了 scope 时校验其格式合法性。
-	if config.Scope != "" {
-		if err := util.ValidateScope(config.Scope); err != nil {
-			return err
-		}
+	// 默认 scope 必填；调用方可通过 ByScope 请求其他独立集合。
+	if err := util.ValidateScope(config.Scope); err != nil {
+		return err
+	}
+	config.Scope = util.CanonicalizeScope(config.Scope)
+	if _, err := config.EffectiveFailureMode(); err != nil {
+		return err
 	}
 
 	// 验证 AuthnConfiguration
@@ -109,7 +115,7 @@ func (v *ConfigValidator) Validate(config *IDaaSClientConfig) error {
 		}
 	}
 
-	if err := validateAuthnMethod(config); err != nil {
+	if err := validateAuthnMethodWithSources(config, customOIDC, customPKCS7); err != nil {
 		return err
 	}
 
@@ -125,7 +131,7 @@ func (v *ConfigValidator) Validate(config *IDaaSClientConfig) error {
 }
 
 // validateAuthnMethod 根据 authnMethod 校验对应的凭证字段（覆盖全部已支持的认证方式，确保配置错误能尽早暴露）。
-func validateAuthnMethod(config *IDaaSClientConfig) error {
+func validateAuthnMethodWithSources(config *IDaaSClientConfig, customOIDC, customPKCS7 bool) error {
 	switch config.AuthnConfiguration.AuthnMethod {
 	case enums.TokenAuthnMethodClientSecretBasic, enums.TokenAuthnMethodClientSecretPost:
 		if config.AuthnConfiguration.ClientSecretEnvVarName == "" {
@@ -158,26 +164,25 @@ func validateAuthnMethod(config *IDaaSClientConfig) error {
 		if config.AuthnConfiguration.ApplicationFederatedCredentialName == "" {
 			return errors.NewConfigError(constants.ApplicationFederatedCredentialNameNotFound, "applicationFederatedCredentialName is required for PKCS7 federated authentication", nil)
 		}
-		if err := validatePkcs7DeployEnvironment(config.AuthnConfiguration.ClientDeployEnvironment); err != nil {
-			return err
+		if !customPKCS7 {
+			if err := validatePkcs7DeployEnvironment(config.AuthnConfiguration.ClientDeployEnvironment); err != nil {
+				return err
+			}
 		}
 	case enums.TokenAuthnMethodOidc:
 		if config.AuthnConfiguration.ApplicationFederatedCredentialName == "" {
 			return errors.NewConfigError(constants.ApplicationFederatedCredentialNameNotFound, "applicationFederatedCredentialName is required for OIDC federated authentication", nil)
 		}
-		if err := validateOidcDeployEnvironment(config); err != nil {
-			return err
+		if !customOIDC {
+			if err := validateOidcDeployEnvironment(config); err != nil {
+				return err
+			}
 		}
 	case enums.TokenAuthnMethodPlugin:
 		if config.AuthnConfiguration.PluginName == "" {
 			return errors.NewConfigError(constants.PluginNameNotFound, "pluginName is required when authnMethod is plugin", nil)
 		}
-		// PLUGIN 方式需要 openApiEndpoint（与 Java SDK 对齐，插件凭证获取依赖 OpenAPI 端点）
-		// 空白字符串 " " 通过 == "" 检查,normalizeEndpoints trim 后变为空,
-		// 插件拿到空端点仍继续执行。用 TrimSpace 拦截纯空白值。
-		if strings.TrimSpace(config.OpenApiEndpoint) == "" {
-			return errors.NewConfigError(constants.OpenApiEndpointNotFound, "openApiEndpoint is required for PLUGIN authentication", nil)
-		}
+
 	case "":
 		// CLIENT 身份 authnMethod 缺失 = authnConfiguration 不完整（HUMAN 已在调用方提前放行），
 		// 复用 AuthnConfigurationNotFound，不单独引入 AuthnMethodNotFound：调用方的处置动作与前者
@@ -221,7 +226,7 @@ func validateHttpConfiguration(httpConfig *HttpConfiguration) error {
 			)
 		}
 	}
-	return nil
+	return ValidateUserAgentConfiguration(httpConfig)
 }
 
 // validateStaleValueBehavior 校验 staleValueBehavior 取值合法性。
@@ -271,6 +276,12 @@ func normalizeTrimmedFields(c *IDaaSClientConfig) {
 	c.OpenApiEndpoint = strings.TrimSpace(c.OpenApiEndpoint)
 	c.Scope = strings.TrimSpace(c.Scope)
 	if c.AuthnConfiguration != nil {
+		c.AuthnConfiguration.normalizeEnums()
+		// Whitespace-only identity becomes absent after normalization. Apply the
+		// same CLIENT default as the factory's pre-validation defaulting stage.
+		if c.AuthnConfiguration.IdentityType == "" {
+			c.AuthnConfiguration.IdentityType = enums.AuthenticationIdentityClient
+		}
 		c.AuthnConfiguration.OidcTokenFilePath = strings.TrimSpace(c.AuthnConfiguration.OidcTokenFilePath)
 		c.AuthnConfiguration.OidcTokenFilePathEnvVarName = strings.TrimSpace(c.AuthnConfiguration.OidcTokenFilePathEnvVarName)
 	}
@@ -387,4 +398,20 @@ func validateOidcDeployEnvironment(config *IDaaSClientConfig) error {
 		}
 	}
 	return nil
+}
+
+// ValidateTokenExchange checks only fields used by a standalone exchange. Client
+// authentication may be supplied on each request without machine identity state.
+func (v *ConfigValidator) ValidateTokenExchange(c *IDaaSClientConfig) error {
+	if c == nil {
+		return errors.NewConfigError(constants.ClientConfigurationNotFound, "client configuration is nil", nil)
+	}
+	normalizeTrimmedFields(c)
+	if c.TokenEndpoint == "" {
+		return errors.NewConfigError(constants.TokenEndpointNotFound, "token endpoint is required", nil)
+	}
+	if err := validateHttpsUrl("tokenEndpoint", c.TokenEndpoint, c.AllowInsecureEndpoint); err != nil {
+		return err
+	}
+	return validateHttpConfiguration(c.HttpConfiguration)
 }

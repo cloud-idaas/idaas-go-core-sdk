@@ -89,6 +89,22 @@ func NewRefreshResult[T any](value T, receivedAt time.Time, expiresIn int64) (Re
 	expiresIn = util.ClampExpiresInSeconds(expiresIn)
 	expiresInDur := util.DurationFromSeconds(expiresIn)
 	expiresAt := receivedAt.Add(expiresInDur)
+	return NewRefreshResultWithExpiration(value, receivedAt, expiresAt)
+}
+
+// NewRefreshResultWithExpiration derives refresh windows from an existing hard
+// deadline and its original receipt time, preserving subsecond lifetimes.
+// A zero receivedAt uses Clock.Now(); expiresAt must be later than receivedAt.
+func NewRefreshResultWithExpiration[T any](value T, receivedAt, expiresAt time.Time) (RefreshResult[T], error) {
+	if receivedAt.IsZero() {
+		receivedAt = GetClock().Now()
+	}
+	if !expiresAt.After(receivedAt) {
+		return RefreshResult[T]{}, errors.NewCacheError(
+			constants.InvalidExpiresAt, "expiration must be later than receipt time", nil,
+		)
+	}
+	expiresInDur := expiresAt.Sub(receivedAt)
 	baseStale := expiresAt.Add(-expiresInDur / 5)    // 80%
 	basePrefetch := expiresAt.Add(-expiresInDur / 3) // 67%
 	// PrefetchTime 必须早于 StaleTime(prefetch-before-stale 设计意图)。

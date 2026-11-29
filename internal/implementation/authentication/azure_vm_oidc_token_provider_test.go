@@ -553,9 +553,57 @@ func TestAzureVm_PanicReleasesWaiters(t *testing.T) {
 	}
 }
 
-// TestAzureVm_BaseContextCancel_StopsWorker 验证//17:baseCtx
-// 取消传播到 worker 的 refreshCtx(WithTimeout(baseCtx,...)),ExecuteContext 看到
-// ctx.Done 提前返回,worker 不挂到 imdsTimeout,且 waiter 经 inf.done 拿到 ctx.Err()。
+func TestAzureVm_PanicDoesNotExposePayload(t *testing.T) {
+	const secret = "synthetic-azure-panic-secret"
+	for _, payload := range []interface{}{secret, errors.New(secret)} {
+		t.Run(fmt.Sprintf("%T", payload), func(t *testing.T) {
+			capture, restore := withCapturingLogger(t)
+			defer restore()
+			mock := &ctxAwareAzureMock{}
+			mock.panicFn = func(*domain.HttpRequest) {
+				if mock.count() == 1 {
+					panic(payload)
+				}
+			}
+			mock.respondFn = func(*domain.HttpRequest) (*domain.HttpResponse, error) {
+				return &domain.HttpResponse{
+					StatusCode: 200,
+					Body:       makeAzureImdsResponseBody("synthetic-recovered-token", time.Now().Add(time.Hour).Unix()),
+				}, nil
+			}
+			provider := NewAzureVmOidcTokenProvider(mock)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			token, err := provider.GetOidcTokenWithContext(ctx)
+			var coded interface{ ErrorCode() string }
+			if token != "" || !errors.As(err, &coded) || coded.ErrorCode() != constants.AzureVmIdentityTokenFetchFailed {
+				t.Fatal("panic must return an empty token and the Azure fetch error code")
+			}
+			for _, format := range []string{"%v", "%+v", "%#v"} {
+				if strings.Contains(fmt.Sprintf(format, err), secret) {
+					t.Error("returned error exposes the panic payload")
+				}
+			}
+			capture.mu.Lock()
+			records := append([][2]string(nil), capture.errors...)
+			capture.mu.Unlock()
+			if len(records) == 0 {
+				t.Error("panic recovery must emit a diagnostic event")
+			}
+			for _, record := range records {
+				if strings.Contains(record[0]+record[1], secret) {
+					t.Error("automatic logs expose the panic payload")
+				}
+			}
+			token, err = provider.GetOidcTokenWithContext(ctx)
+			if err != nil || token != "synthetic-recovered-token" || mock.count() != 2 {
+				t.Fatal("a later request must recover after the failed worker finishes")
+			}
+		})
+	}
+}
+
+// TestAzureVm_BaseContextCancel_StopsWorker 验证 baseCtx 取消会停止共享刷新。
 func TestAzureVm_BaseContextCancel_StopsWorker(t *testing.T) {
 	token := makeFakeJwtForAzure(time.Now().Add(time.Hour).Unix())
 	expiresOn := time.Now().Add(time.Hour).Unix()

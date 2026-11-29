@@ -34,12 +34,20 @@ type echoPlugin struct {
 
 func (p *echoPlugin) GetName() string { return integrationEchoPluginName }
 
-func (p *echoPlugin) GetIDaaSCredential(scope string) (credential.IDaaSCredential, error) {
+func (p *echoPlugin) GetIDaaSCredential(scope string) (*credential.IDaaSTokenResponse, error) {
 	p.mu.Lock()
 	p.lastScope = scope
 	p.mu.Unlock()
 	// inner 在构造时绑定 cfg.Scope；若外层/内层 scope 不一致，可在用例子断言里看到差异
-	return p.inner.GetCredential()
+	value, err := p.inner.GetCredential()
+	if err != nil {
+		return nil, err
+	}
+	response, ok := value.(*credential.IDaaSTokenResponse)
+	if !ok || response == nil {
+		return nil, idaaserrors.NewCredentialError(constants.InvalidTokenResponse, "inner provider did not return a standard token response", nil)
+	}
+	return response, nil
 }
 
 func (p *echoPlugin) takenScope() string {
@@ -85,7 +93,7 @@ func TestPluginAuthn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("authnMethod=plugin 获取 Token 失败: %v\n%s", err, describeError(err))
 	}
-	assertCredential(t, cred, "cloud_account_resource:manage_all")
+	assertCredential(t, cred, cfg.Scope)
 
 	if got := p.takenScope(); got != cfg.Scope {
 		t.Errorf("插件收到的 scope=%q, 与配置 scope=%q 不一致", got, cfg.Scope)

@@ -11,6 +11,8 @@ type IDaaSCredentialProvider interface {
 	// 请求链路中优先用 GetCredentialWithContext(ctx) 以支持取消与 deadline。
 	GetCredential() (credential.IDaaSCredential, error)
 
-	// GetCredentialWithContext ctx 透传至底层 HTTP 请求，上层 ctx 取消时可中断凭证刷新的网络 IO。
+	// GetCredentialWithContext cancels this caller's wait when ctx is done.
+	// A shared cache refresh runs under the provider lifecycle and refresh budget;
+	// canceling one waiter does not interrupt work needed by other callers.
 	GetCredentialWithContext(ctx context.Context) (credential.IDaaSCredential, error)
 }

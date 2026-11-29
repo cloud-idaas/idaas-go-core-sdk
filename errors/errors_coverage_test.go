@@ -406,19 +406,18 @@ func TestNewOAuth2Error(t *testing.T) {
 
 func TestOAuth2Error_Error_WithDescription(t *testing.T) {
 	err := NewOAuth2Error(400, "invalid_grant", "the grant is invalid", "", nil)
-	want := "[OAuth2 invalid_grant] (HTTP 400): the grant is invalid"
+	want := "[OAuth2 invalid_grant] (HTTP 400)"
 	if got := err.Error(); got != want {
 		t.Errorf("Error() = %q, want %q", got, want)
 	}
 }
 
-func TestOAuth2Error_Error_LongDescriptionTruncated(t *testing.T) {
+func TestOAuth2Error_Error_LongDescriptionNotReflected(t *testing.T) {
 	longDesc := strings.Repeat("A", 600)
 	err := NewOAuth2Error(500, "server_error", longDesc, "", nil)
 	got := err.Error()
-	// The error_description portion must be truncated to 512 + suffix
-	wantDesc := strings.Repeat("A", 512) + "...(truncated)"
-	want := "[OAuth2 server_error] (HTTP 500): " + wantDesc
+	// Even a short prefix of untrusted diagnostics must not enter logs.
+	want := "[OAuth2 server_error] (HTTP 500)"
 	if got != want {
 		t.Errorf("Error() not truncated properly:\n got len=%d\nwant len=%d", len(got), len(want))
 	}
@@ -432,11 +431,11 @@ func TestOAuth2Error_Error_LongDescriptionTruncated(t *testing.T) {
 	}
 }
 
-func TestOAuth2Error_Error_DescriptionExactly512NotTruncated(t *testing.T) {
+func TestOAuth2Error_Error_DescriptionExactly512NotReflected(t *testing.T) {
 	desc := strings.Repeat("B", 512)
 	err := NewOAuth2Error(400, "invalid_grant", desc, "", nil)
 	got := err.Error()
-	want := "[OAuth2 invalid_grant] (HTTP 400): " + desc
+	want := "[OAuth2 invalid_grant] (HTTP 400)"
 	if got != want {
 		t.Errorf("Error() should not truncate at exactly 512 bytes")
 	}

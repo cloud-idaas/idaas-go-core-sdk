@@ -14,12 +14,13 @@ on:
     branches: [main, master]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -27,12 +28,11 @@ env:
   MODULE_PATH: github.com/cloud-idaas/idaas-go-core-sdk
   # SDK 承诺的最低 Go 版本
   GO_FLOOR: "1.18"
-  # 开发/发布使用的 Go 版本（lint、govulncheck、覆盖率等在此版本上跑）
-  # 必须钉在"当前仍受支持"的大版本：Go 每个大版本支持到出现两个更新主版本即 EOL，
-  # EOL 版本不再回填 stdlib 安全补丁，govulncheck 会持续报红。1.22 已 EOL（47 条
-  # stdlib vulns）；bump 到 1.27（2026-08 GA，最新受支持大版本）后这些 vulns 由
-  # 工具链侧修复，govulncheck 退回 exit 0。GO_FLOOR=1.18 下限作业不受影响（独立 job）。
-  GO_STABLE: "1.27"
+  # Pin the patched build/test toolchain; keep the independent Go 1.18 floor.
+  GO_STABLE: "1.27.4"
+  # Pin source analysis separately; also scan the release-toolchain binary.
+  GO_VULN_SOURCE: "1.26.11"
+  GOVULNCHECK_VERSION: "v1.10.0"
   # 覆盖率下限（百分比）。
   # 实测行覆盖率 ~90%,门禁对齐实测值设为 90:既守住已覆盖范围,
   # 又能在覆盖率下滑时及时拦截。禁止回调到更低值。
@@ -52,6 +52,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_FLOOR }}
@@ -62,8 +65,8 @@ jobs:
       - name: build
         run: go build ./...
       - name: vet
-        # vet 会解析全部 import，是捕获"误用高版本 stdlib"的第二道闸
-        run: go vet ./...
+        # Go 1.18 stdmethods predates Unwrap() []error; the stable job runs full vet.
+        run: go vet -stdmethods=false ./...
       - name: test (no race, 1.18 floor)
         # 下限作业只验证"能跑通"，-race 的完整回归交给 test 作业
         run: go test ./...
@@ -77,6 +80,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: go.mod module path must equal the published path
         run: |
@@ -86,6 +92,9 @@ jobs:
             echo "Go 的 module path 同时是抓取地址，二者不一致会让 go get 直接失败。"
             exit 1
           fi
+
+      - name: release version validation
+        run: sh scripts/test-release-version.sh
 
       - name: no internal references left in the repository
         # 内部域名 / 内部仓库路径 / 日常、预发环境 endpoint 不得出现在仓库任何文件里：
@@ -112,8 +121,7 @@ jobs:
           fi
 
       - name: LICENSE must be the verbatim Apache-2.0 text
-        # 任何改动都会让它变成"自定义许可证"，pkg.go.dev 与企业许可证扫描将无法识别。
-        # 版权与商标声明请写在 NOTICE，不要改 LICENSE。
+        # Keep project attribution in NOTICE and preserve the standard license text.
         run: |
           expected="cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
           actual="$(sha256sum LICENSE | awk '{print $1}')"
@@ -154,6 +162,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@v6
         with:
           # golangci-lint v1.62 由 Go 1.22 构建,只能读取 export data <= v2;
@@ -172,6 +183,8 @@ jobs:
         with:
           version: ${{ env.GOLANGCI_LINT_VERSION }}
           args: --timeout=5m
+      - name: source comments
+        run: go run ./scripts/sdk-check comments
 
   # ---------------------------------------------------------------------------
   # 4. 竞态检测 + 覆盖率
@@ -182,13 +195,22 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_STABLE }}
+      - name: vet
+        run: go vet ./...
+      - name: integration output regression
+        run: bash scripts/test-integration-output.sh
       - name: test with race detector
         # 凭证缓存涉及 singleflight / 后台预取 goroutine / 代数计数器，
         # -race 是这部分代码唯一有效的回归手段，不可省。
         run: go test -race -covermode=atomic -coverprofile=coverage.out ./...
+      - name: repeated shuffled lifecycle tests
+        run: go test -race -shuffle=20261125 -count=2 ./cache ./factory ./http
       - name: coverage gate
         run: |
           total="$(go tool cover -func=coverage.out | awk '/^total:/{print substr($3, 1, length($3)-1)}')"
@@ -212,6 +234,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_STABLE }}
@@ -236,16 +261,27 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VULN_SOURCE }}
+      - name: install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}
+      - name: scan SDK and sample source
+        run: |
+          govulncheck ./...
+          (cd samples && govulncheck ./...)
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_STABLE }}
-      - name: install govulncheck
-        # 固定旧版(v1.1.0)内置的 x/tools 无法解析新版 Go 标准库
-        # (报 "invalid array length -delta * delta");漏洞数据库本就是实时拉取,
-        # 工具跟随 latest 与 runner 的 Go 保持兼容。
-        run: go install golang.org/x/vuln/cmd/govulncheck@latest
-      - name: scan
-        run: govulncheck ./...
+      - name: scan stable-toolchain binary
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}
+          vuln_binary="$RUNNER_TEMP/obtain-token"
+          go build -C samples -o "$vuln_binary" ./obtain-token
+          govulncheck -mode=binary "$vuln_binary"
 
   # ---------------------------------------------------------------------------
   # 5b. 密钥泄露扫描（gitleaks）。全仓扫描，用内置默认规则。
@@ -259,6 +295,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
           fetch-depth: 0
       # gitleaks-action 对 org 仓库强制要求付费 GITLEAKS_LICENSE;
       # gitleaks CLI 本身是 AGPL-3.0(开源仓库免费),改为下载固定版 CLI 直接跑。
@@ -280,10 +318,15 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_STABLE }}
           cache-dependency-path: samples/go.sum
+      - name: test sample build script
+        run: bash scripts/test-build-samples.sh
       - name: build
         # 用样例自己声明的 Go 版本构建；样例的依赖不会反向污染主模块下限。
         working-directory: samples
@@ -292,20 +335,21 @@ jobs:
         working-directory: samples
         run: go vet ./...
 
-  # ---------------------------------------------------------------------------
-  # 7. 集成测试作业。带 `-tags=integration` 编译集成测试包（验证其可编译），
-  #     运行时由 skipIfIntegrationDisabled 在缺凭证/不可达时逐用例 t.Skip，
-  #     因此 CI 无凭证也能通过（不 fail）。IDAAS_IT=off 可整体关闭。
-  # ---------------------------------------------------------------------------
+  # Compile the live integration suite with cloud requests disabled.
   integration:
     name: integration (skip on missing creds)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_STABLE }}
       - name: integration tests
-        # 无凭证时全部 skip；有凭证（secrets/vars 注入 + IDAAS_IT≠off）才真跑。
+        env:
+          IDAAS_IT: "off"
+        # Compile the integration suite without making cloud requests.
         run: go test -tags=integration -race ./...

@@ -25,6 +25,8 @@ type IDaaSError interface {
 // AsIDaaSError 把任意 error 断言为 IDaaSError。
 //
 // 它沿 Unwrap 链查找,因此即便 SDK 错误被调用方用 fmt.Errorf("%w") 再包了一层也能取到。
+// Like errors.As, it may match a typed-nil target; callers must check that target
+// before invoking methods. HasCode and RequestIdOf safely ignore typed nils.
 func AsIDaaSError(err error) (IDaaSError, bool) {
 	var target IDaaSError
 	if stderrors.As(err, &target) {
@@ -46,7 +48,7 @@ func HasCode(err error, code string) bool {
 	visited := make(map[uintptr]bool)
 	var walk func(e error) bool
 	walk = func(e error) bool {
-		if e == nil {
+		if isNilError(e) {
 			return false
 		}
 		ptr := errorPointer(e)
@@ -92,6 +94,20 @@ func errorPointer(e error) uintptr {
 	return 0
 }
 
+// isNilError detects nil dynamic values before calling their methods.
+func isNilError(err error) bool {
+	if err == nil {
+		return true
+	}
+	v := reflect.ValueOf(err)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
 // RequestIdOf 取出错误链上的第一个非空 requestId;没有则返回空串。
 //
 // 调用方通常直接用 `ie.RequestId()`,此函数用于手上只有 error 的场景。
@@ -99,7 +115,7 @@ func errorPointer(e error) uintptr {
 // 从 err 自身开始遍历（而非 Unwrap(err)），因此只实现了 RequestId() string
 // 但不实现 IDaaSError / Unwrap 的第三方错误也能被取到。
 func RequestIdOf(err error) string {
-	if err == nil {
+	if isNilError(err) {
 		return ""
 	}
 	if ie, ok := err.(IDaaSError); ok {
@@ -159,7 +175,7 @@ func requestIdFromChain(err error) string {
 	visited := make(map[uintptr]bool)
 	var walk func(e error) string
 	walk = func(e error) string {
-		if e == nil {
+		if isNilError(e) {
 			return ""
 		}
 		ptr := errorPointer(e)

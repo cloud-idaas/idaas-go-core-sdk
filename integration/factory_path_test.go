@@ -47,7 +47,7 @@ func TestFactoryPublicApiFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("factory 链路取 Token 失败: %v\n%s", err, describeError(err))
 	}
-	assertCredential(t, cred, "cloud_account_resource:manage_all")
+	assertCredential(t, cred, cfg.Scope)
 
 	p2, err := factory.GetIDaaSCredentialProvider()
 	if err != nil {

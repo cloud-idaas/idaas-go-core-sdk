@@ -14,13 +14,17 @@ import (
 // 与 Java / Python SDK 对齐（跨语言配置文件可移植）。
 // 旧 tag 仍可反序列化，但命中时打 WARN 提示迁移（见 UnmarshalJSON）。
 //
-// ConnectTimeout / ReadTimeout 的 JSON tag 移除 omitempty，
-// 使 0 值在 JSON round-trip 中被保留（"显式 0"与"未设置"可区分）。
-// 0 值在 Defaulting 阶段被替换为默认值 5000/10000（见 ApplyDefaults）。
+// ConnectTimeout / ReadTimeout 序列化时包含零值。
+// 缺省和显式 0 均使用默认值 5000/10000 毫秒（见 ApplyDefaults）。
 type HttpConfiguration struct {
-	ConnectTimeout      int  `json:"connectTimeout"` // 毫秒，0 = 未设置（Defaulting 阶段补默认 5000）
-	ReadTimeout         int  `json:"readTimeout"`    // 毫秒，0 = 未设置（Defaulting 阶段补默认 10000）
-	UnsafeIgnoreSSLCert bool `json:"unsafeIgnoreSslCert,omitempty"`
+	ConnectTimeout                 int    `json:"connectTimeout"` // 毫秒，0 = 未设置（Defaulting 阶段补默认 5000）
+	ReadTimeout                    int    `json:"readTimeout"`    // 毫秒，0 = 未设置（Defaulting 阶段补默认 10000）
+	UnsafeIgnoreSSLCert            bool   `json:"unsafeIgnoreSslCert,omitempty"`
+	UserAgentHostnameEnabled       *bool  `json:"userAgentHostnameEnabled,omitempty"`
+	UserAgentHostname              string `json:"userAgentHostname,omitempty"`
+	UserAgentApplicationName       string `json:"userAgentApplicationName,omitempty"`
+	UserAgentApplicationVersion    string `json:"userAgentApplicationVersion,omitempty"`
+	UserAgentDeploymentEnvironment string `json:"userAgentDeploymentEnvironment,omitempty"`
 }
 
 // DefaultHttpConfiguration 返回带默认值的 HTTP 配置。
@@ -50,6 +54,12 @@ func (h *HttpConfiguration) ApplyDefaults() {
 // httpConfigurationAlias 用于 UnmarshalJSON 时先解码到 alias（tag 全部为 string），
 // 再手动赋值，避免二次 UnmarshalJSON 递归。
 type httpConfigurationAlias struct {
+	UserAgentHostnameEnabled       *bool  `json:"userAgentHostnameEnabled,omitempty"`
+	UserAgentHostname              string `json:"userAgentHostname,omitempty"`
+	UserAgentApplicationName       string `json:"userAgentApplicationName,omitempty"`
+	UserAgentApplicationVersion    string `json:"userAgentApplicationVersion,omitempty"`
+	UserAgentDeploymentEnvironment string `json:"userAgentDeploymentEnvironment,omitempty"`
+
 	ConnectTimeout      int             `json:"connectTimeout"`
 	ReadTimeout         int             `json:"readTimeout"`
 	UnsafeIgnoreSSLCert json.RawMessage `json:"unsafeIgnoreSslCert,omitempty"`
@@ -69,6 +79,12 @@ func (h *HttpConfiguration) UnmarshalJSON(data []byte) error {
 
 	h.ConnectTimeout = alias.ConnectTimeout
 	h.ReadTimeout = alias.ReadTimeout
+	h.UnsafeIgnoreSSLCert = false
+	h.UserAgentHostnameEnabled = alias.UserAgentHostnameEnabled
+	h.UserAgentHostname = alias.UserAgentHostname
+	h.UserAgentApplicationName = alias.UserAgentApplicationName
+	h.UserAgentApplicationVersion = alias.UserAgentApplicationVersion
+	h.UserAgentDeploymentEnvironment = alias.UserAgentDeploymentEnvironment
 
 	// 新 tag 优先
 	if len(alias.UnsafeIgnoreSSLCert) > 0 {

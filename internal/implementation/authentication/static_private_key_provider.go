@@ -2,7 +2,6 @@ package authentication
 
 import (
 	"context"
-	"crypto/ecdsa"
 	"crypto/rsa"
 	"fmt"
 
@@ -49,7 +48,7 @@ func NewStaticPrivateKeyAssertionProvider(
 // 阿里云 IDaaS private_key_jwt 规范：
 //
 //	grant_type=client_credentials, client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer,
-//	client_assertion=<RS256/ES256 JWT>, client_id=<clientId>
+//	client_assertion=<RS256 JWT>, client_id=<clientId>
 //
 // 注意不要使用 RFC 7523 的 jwt-bearer grant（grant_type=urn:...:jwt-bearer + assertion=...），
 // 那是另一种用 JWT 直接换 token 的 grant，阿里云 IDaaS 不接受这种方式做客户端认证，会返回 401。
@@ -94,14 +93,12 @@ func (p *StaticPrivateKeyAssertionProvider) createAssertion() (string, error) {
 	switch key := p.privateKey.(type) {
 	case *rsa.PrivateKey:
 		return util.SignJwtRS256(claims, key)
-	case *ecdsa.PrivateKey:
-		return util.SignJwtES256(claims, key)
 	default:
 		// 严禁静默返回空字符串：调用方拿到空 assertion 提交后，服务器会回 invalid_client，
 		// 用户根本看不出来是密钥类型不对。这里直接抛出结构化错误以便排查。
 		return "", errors.NewConfigError(
 			"UnsupportedPrivateKeyType",
-			fmt.Sprintf("unsupported private key type %T (expected *rsa.PrivateKey or *ecdsa.PrivateKey)", p.privateKey),
+			fmt.Sprintf("private_key_jwt requires an RSA private key (got %T)", p.privateKey),
 			nil,
 		)
 	}

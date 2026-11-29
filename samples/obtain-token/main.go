@@ -13,10 +13,11 @@
 //
 // 用法：
 //
-//	go run ./samples/obtain-token # 走默认优先级
-//	go run ./samples/obtain-token -config /path/to/cfg.json # 单配置
-//	go run ./samples/obtain-token -config a.json -config b.json -config c.json # 多配置批量
-//	go run ./samples/obtain-token -config "a.json,b.json,c.json" # 逗号分隔
+//	cd samples
+//	go run ./obtain-token # 走默认优先级
+//	go run ./obtain-token -config /path/to/cfg.json # 单配置
+//	go run ./obtain-token -config a.json -config b.json -config c.json # 多配置批量
+//	go run ./obtain-token -config "a.json,b.json,c.json" # 逗号分隔
 //
 // 各 authnMethod 对应的配置文件示例参见 samples/README.md。
 //

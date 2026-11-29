@@ -100,6 +100,12 @@ const (
 	MultipleAudienceNotSupported = "MultipleAudienceNotSupported"
 	// InvalidExpiresIn token 响应的 expires_in 非正数（0 或负值），会导致退化缓存。
 	InvalidExpiresIn                = "InvalidExpiresIn"
+	LegacyPluginCallInProgress      = "LegacyPluginCallInProgress"
+	InvalidParameter                = "InvalidParameter"
+	InvalidFailureMode              = "InvalidFailureMode"
+	InvalidExpiresAt                = "InvalidExpiresAt"
+	InvalidTokenResponse            = "InvalidTokenResponse"
+	IssuedTokenTypeNotFound         = "IssuedTokenTypeNotFound"
 	UnsupportedAuthenticationMethod = "UnsupportedAuthenticationMethod"
 	// InvalidStaleValueBehavior staleValueBehavior 取值不在 BLOCK / ALLOW / REFRESH 之内。
 	InvalidStaleValueBehavior = "InvalidStaleValueBehavior"
@@ -166,7 +172,7 @@ const (
 	CachedRefreshInBackoff = "CachedRefreshInBackoff"
 	// RefreshPanicRecovered 刷新 goroutine(leader 同步 worker / async worker)
 	// 顶层 recover 捕获到 panic 时写入的错误码。缓存类。
-	// recovered 值转 string 入 message,不入 kv(避免结构化字段被滥用)。
+	// 使用固定错误消息；不格式化或记录可能含凭据的 recovered 值。
 	// Experimental:beta 阶段接入;recover 语义对齐"所有 goroutine 须 recover"。
 	RefreshPanicRecovered = "RefreshPanicRecovered"
 	DeviceCodeTimeout     = "DeviceCodeTimeout"

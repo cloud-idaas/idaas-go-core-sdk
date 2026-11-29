@@ -104,7 +104,7 @@ type hintLogger struct {
 	once sync.Once
 }
 
-const hintBanner = "[cloud-idaas-go-sdk] no logger configured; the SDK reported a problem below. " +
+const hintBanner = "[idaas-go-core-sdk] no logger configured; the SDK reported a problem below. " +
 	"Install an adapter (e.g. github.com/cloud-idaas/idaas-go-core-sdk/logger/adapters/slog) " +
 	"to receive SDK diagnostics. This notice is printed only once."
 
@@ -122,7 +122,7 @@ func (h *hintLogger) Error(_ context.Context, msg string, kv ...interface{}) {
 func (h *hintLogger) emit(level Level, msg string, kv []interface{}) {
 	h.once.Do(func() {
 		fmt.Fprintln(os.Stderr, hintBanner)
-		fmt.Fprintln(os.Stderr, "[cloud-idaas-go-sdk] "+level.String()+" "+msg+formatKV(kv))
+		fmt.Fprintln(os.Stderr, "[idaas-go-core-sdk] "+level.String()+" "+msg+formatKV(kv))
 	})
 }
 

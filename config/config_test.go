@@ -105,6 +105,7 @@ func TestConfigReaderLoadFromEnv(t *testing.T) {
 
 func TestConfigValidatorValidateSuccess(t *testing.T) {
 	config := &IDaaSClientConfig{
+		Scope:          "api://test.example.com|read",
 		ClientId:       "test_client_id",
 		InstanceId:     "test_instance_id",
 		IssuerEndpoint: "https://test.example.com/oauth2",
@@ -125,6 +126,7 @@ func TestConfigValidatorValidateSuccess(t *testing.T) {
 
 func TestConfigValidatorValidateMissingClientId(t *testing.T) {
 	config := &IDaaSClientConfig{
+		Scope:          "api://test.example.com|read",
 		InstanceId:     "test_instance_id",
 		IssuerEndpoint: "https://test.example.com/oauth2",
 		TokenEndpoint:  "https://test.example.com/oauth2/token",
@@ -144,6 +146,7 @@ func TestConfigValidatorValidateMissingClientId(t *testing.T) {
 
 func TestConfigValidatorValidateMissingAuthnConfig(t *testing.T) {
 	config := &IDaaSClientConfig{
+		Scope:          "api://test.example.com|read",
 		ClientId:       "test_client_id",
 		InstanceId:     "test_instance_id",
 		IssuerEndpoint: "https://test.example.com/oauth2",
@@ -162,6 +165,7 @@ func TestConfigValidatorValidateMissingAuthnConfig(t *testing.T) {
 func TestConfigValidator_AllAuthnMethodBranches(t *testing.T) {
 	baseConfig := func() *IDaaSClientConfig {
 		return &IDaaSClientConfig{
+			Scope:          "api://test.example.com|read",
 			ClientId:       "cid",
 			InstanceId:     "iid",
 			IssuerEndpoint: "https://i.example.com",
@@ -493,6 +497,7 @@ func TestNormalizeTrimmedFields_TrimsIdentityFields_PreservesScope(t *testing.T)
 func TestNormalizeTrimmedFields_RejectsWhitespaceIdentity(t *testing.T) {
 	for _, bad := range []string{" ", "\t\n", "  "} {
 		cfg := &IDaaSClientConfig{
+			Scope:          "api://test.example.com|read",
 			ClientId:       bad,
 			InstanceId:     "test_instance_id",
 			IssuerEndpoint: "https://test.example.com/oauth2",

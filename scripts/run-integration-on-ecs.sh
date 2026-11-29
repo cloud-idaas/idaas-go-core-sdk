@@ -5,7 +5,7 @@
 # 为什么需要这个脚本：
 #   PKCS7(clientDeployEnvironment=ALIBABA_CLOUD_ECS) 依赖 ECS 元数据服务 IMDSv2
 #   (http://100.100.100.200)，该地址在 SDK 里硬编码，只有真正跑在 ECS 实例内才可达。
-#   本脚本先探活，再跑用例，最后只输出脱敏后的令牌摘要。
+#   本脚本先探活，再跑用例，只显示和保存测试状态，不复制认证诊断正文。
 #
 # 用法：
 #   ./scripts/run-integration-on-ecs.sh                        # 探活 IMDS + 跑 TestPkcs7
@@ -120,7 +120,7 @@ log_info "Go: $(go version)"
 if [[ "${DRY_RUN}" == "true" ]]; then
     RUN_REGEX="$(IFS='|'; echo "${TEST_NAMES[*]}")"
     log_warn "dry-run，将执行以下命令但不会实际运行："
-    echo "  go test -count=1 -tags integration -v -run '^(${RUN_REGEX})$' ${INTEGRATION_DIR}"
+    echo "  go test -count=1 -json -tags integration -run '^(${RUN_REGEX})$' ${INTEGRATION_DIR} | sdk-check test-summary"
     exit 0
 fi
 
@@ -200,54 +200,45 @@ fi
 
 # ---------------- 执行 ----------------
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
-# 用 mktemp 创建 0600 日志文件，避免令牌片段/clientId/服务端错误泄漏给同机其他用户。
+# The filter is built before any authenticated test runs. No raw test output is saved.
+if ! go test -run '^$' ./scripts/sdk-check > /dev/null 2>&1; then
+    log_error "无法构建测试状态过滤器；请先运行 go test ./scripts/sdk-check 检查构建"
+    exit 2
+fi
+# mktemp creates a private 0600 status log.
 LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/idaas-integration-${RUN_ID}.XXXXXX")"
 # 锚定 -run 正则：^(...)$ 防止 pkcs7 误匹配 TestPkcs7AwsEc2、oidc 误匹配多云用例。
 RUN_REGEX="$(IFS='|'; echo "${TEST_NAMES[*]}")"
-GO_TEST_ARGS=(-count=1 -tags integration -v -run "^(${RUN_REGEX})$" "${INTEGRATION_DIR}")
+GO_TEST_ARGS=(-count=1 -json -tags integration -run "^(${RUN_REGEX})$" "${INTEGRATION_DIR}")
 
 log_info "用例: ${TEST_NAMES[*]}"
-log_info "完整日志: ${LOG_FILE}"
+log_info "状态日志: ${LOG_FILE}"
 
 set +e
-go test "${GO_TEST_ARGS[@]}" 2>&1 | tee "${LOG_FILE}"
-RC=${PIPESTATUS[0]}
+go test "${GO_TEST_ARGS[@]}" 2>&1 | go run ./scripts/sdk-check test-summary | tee "${LOG_FILE}"
+RESULTS=("${PIPESTATUS[@]}")
 set -e
 
-# ---------------- 摘要（令牌已脱敏，避免落到 shell 历史/日志文件） ----------------
-echo
-log_info "${C_BOLD}结果摘要${C_RESET}"
-grep -E "^(--- (PASS|FAIL|SKIP)|ok|FAIL)" "${LOG_FILE}" | sed 's/^/  /' || true
-grep -E "✅ 获取成功|JWT header" "${LOG_FILE}" | sed 's/^/  /' || true
-
-if [[ ${RC} -ne 0 ]]; then
-    echo
-    if grep -q "DnsLookupFailed\|no such host" "${LOG_FILE}"; then
-        log_error "令牌域名解析失败：ECS 需能解析你的 IDaaS 实例域名，检查 VPC DNS / hosts 条目"
-    elif grep -q "invalid_client\|unauthorized_client\|HTTP 4" "${LOG_FILE}"; then
-        log_error "服务端拒绝：请确认应用联邦凭证名称与 clientDeployEnvironment 与服务端登记一致（如 ql_pkcs7_test）"
-    fi
+if [[ ${RESULTS[1]} -ne 0 || ${RESULTS[2]} -ne 0 ]]; then
+    log_error "测试状态解析或日志写入失败；未保存原始诊断"
     exit 1
 fi
-
-# 退出码为 0 不等于真的跑过：用例可能被整体 skip（缺凭证 / 非 ECS），必须说清楚。
-# 注意：Go 在所有子用例 SKIP 时仍对父测试（如 TestAllAuthnMethods）输出 --- PASS，
-# 所以只统计带缩进的子用例行；无子用例时（简单测试）回退到顶层行。
-sub_skips="$(grep -cE '^    +--- SKIP:' "${LOG_FILE}" || true)"
-sub_passes="$(grep -cE '^    +--- PASS:' "${LOG_FILE}" || true)"
-sub_fails="$(grep -cE '^    +--- FAIL:' "${LOG_FILE}" || true)"
-# 无子用例行时（简单测试无子用例）回退到顶层行
-if [[ "${sub_skips}" -eq 0 && "${sub_passes}" -eq 0 && "${sub_fails}" -eq 0 ]]; then
-    sub_skips="$(grep -cE '^--- SKIP:' "${LOG_FILE}" || true)"
-    sub_passes="$(grep -cE '^--- PASS:' "${LOG_FILE}" || true)"
+if [[ ${RESULTS[0]} -ne 0 ]]; then
+    log_error "集成测试失败；请核对所选场景的配置、凭证和网络，原始认证诊断未写入日志"
+    exit 1
 fi
-skips="${sub_skips}"; passes="${sub_passes}"
-if [[ "${sub_fails}" -gt 0 ]]; then
-    log_error "存在 ${sub_fails} 个失败的子用例"
+counts="$(awk -F'[ =]+' '/^SUMMARY PASS=[0-9]+ FAIL=[0-9]+ SKIP=[0-9]+$/ {print $3, $5, $7}' "${LOG_FILE}")"
+if [[ ! "$counts" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]]; then
+    log_error "缺少测试状态汇总"
+    exit 1
+fi
+read -r passes fails skips <<< "$counts"
+if [[ "$fails" -gt 0 ]]; then
+    log_error "存在 ${fails} 个失败用例"
     exit 1
 fi
 if [[ "${skips}" -gt 0 && "${passes}" -eq 0 ]]; then
-    log_warn "没有用例真正执行（${skips} 个被跳过）。跳过原因见上方日志，通常是缺凭证或不在 ECS 上"
+    log_warn "没有用例真正执行（${skips} 个被跳过）；请检查配置、凭证及运行环境"
     exit 0
 fi
 

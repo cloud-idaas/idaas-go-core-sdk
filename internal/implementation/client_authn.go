@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/rsa"
-	"encoding/base64"
 	"fmt"
 	"net/url"
 	"os"
@@ -79,7 +78,7 @@ func signClientAssertion(clientId, tokenEndpoint string, privateKey interface{})
 	case *rsa.PrivateKey:
 		return util.SignJwtRS256(claims, key)
 	case *ecdsa.PrivateKey:
-		return util.SignJwtES256(claims, key)
+		return util.SignJwtECDSA(claims, key)
 	default:
 		return "", errors.NewConfigError(
 			constants.UnsupportedPrivateKeyType,
@@ -171,11 +170,11 @@ func fetchOidcToken(ctx context.Context, cfg *config.IDaaSClientConfig, httpClie
 	case enums.ClientDeployEnvironmentAzureVm:
 		// Azure VM OIDC：从 IMDS Managed Identity 获取 ID Token
 		// resource 固定为 https://management.azure.com/
-		// ID010: 注入调用方 ctx 作为 baseCtx,使后台 IMDS fetch worker 的
+		// 注入调用方 ctx 作为 baseCtx,使后台 IMDS fetch worker 的
 		// refreshCtx(WithTimeout(baseCtx,...)) 能感知调用方取消;否则 baseCtx=nil
 		// 回退 Background,调用方取消后 worker 仍跑到 imdsTimeout 才停(泄漏窗口)。
 		// provider 是 fetchOidcToken 局部变量(每次 GetCredential 新建),注入 per-call ctx 安全。
-		oidcTokenProvider = authentication.NewAzureVmOidcTokenProvider(httpClient).WithBaseContext(ctx)
+		oidcTokenProvider = authentication.NewAzureVmOidcTokenProvider(httpClient).WithBaseContext(ctx).WithImdsTimeout(HTTPBudget(cfg))
 	case enums.ClientDeployEnvironmentComputer:
 		// COMPUTER（本地开发模式）：从配置的文件路径读取 OIDC token
 		// 与 KUBERNETES 的区别：不回落到默认 K8s service account 路径，
@@ -229,12 +228,8 @@ func buildClientAuthentication(ctx context.Context, cfg *config.IDaaSClientConfi
 		if err != nil {
 			return oauth2.ClientAuthentication{}, err
 		}
-		// (RFC 6749): client_id 与 client_secret 在拼接前需各自做
-		// application/x-www-form-urlencoded 编码,再 base64。对纯字母数字的 id/secret
-		// 是 no-op,但对含 ':' / '+' / 空格等特殊字符的凭证能避免 basic 头被截断/误解析。
-		basic := base64.StdEncoding.EncodeToString(
-			[]byte(url.QueryEscape(cfg.ClientId) + ":" + url.QueryEscape(secret)))
-		auth.Headers = map[string]string{"Authorization": "Basic " + basic}
+		form.Del(constants.ParamClientID)
+		auth.Headers = map[string]string{"Authorization": oauth2.BasicAuthHeader(cfg.ClientId, secret)}
 	case enums.TokenAuthnMethodClientSecretPost:
 		secret, err := readClientSecret(cfg)
 		if err != nil {
@@ -256,6 +251,9 @@ func buildClientAuthentication(ctx context.Context, cfg *config.IDaaSClientConfi
 		key, err := loadClientPrivateKey(cfg, "private_key_jwt")
 		if err != nil {
 			return oauth2.ClientAuthentication{}, err
+		}
+		if _, ok := key.(*rsa.PrivateKey); !ok {
+			return oauth2.ClientAuthentication{}, errors.NewConfigError(constants.UnsupportedPrivateKeyType, "private_key_jwt requires an RSA private key", nil)
 		}
 		assertion, err := signClientAssertion(cfg.ClientId, cfg.TokenEndpoint, key)
 		if err != nil {

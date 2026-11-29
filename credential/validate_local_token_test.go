@@ -124,7 +124,7 @@ func TestIDaaSTokenResponse_String(t *testing.T) {
 		t.Errorf("String() must not leak raw refresh credential, got: %s", s)
 	}
 
-	// Should contain redacted form (prefix + *** marker)
+	// Should contain redacted form (length + *** marker)
 	if !strings.Contains(s, "***") {
 		t.Errorf("String() should contain redacted marker '***', got: %s", s)
 	}

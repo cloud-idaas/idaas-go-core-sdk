@@ -17,11 +17,12 @@ func (noopListener) OnDegradationExited(enums.TokenState) {}
 
 // TestFactory_Reset_ClearsListeners 验证 Reset 必须清空已注册的 TokenListener。
 //
-// Reset 清空 providers / exchangeProviders / warmupCancel / warmupDone /
+// Reset 清空 providers / exchangeProviders /
 // initGeneration 与 listeners:重新 Initialize 后,旧生命周期的 listener 不应
 // 残留并被新生命周期的刷新事件触发,避免跨生命周期回调和 use-after-reset。
 func TestFactory_Reset_ClearsListeners(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	f := GetInstance()
@@ -50,6 +51,7 @@ func TestFactory_Reset_ClearsListeners(t *testing.T) {
 // TestFactory_Reset_NilListenersNoPanic Reset 在 listeners 为空时不应 panic。
 func TestFactory_Reset_NilListenersNoPanic(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	f := GetInstance()

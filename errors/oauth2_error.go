@@ -3,52 +3,25 @@ package errors
 import (
 	"fmt"
 	"regexp"
-	"unicode/utf8"
 
 	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
 )
-
-// maxErrorDescLen 是 OAuth2Error.Error() / ServerError.Message 中 error_description
-// 文本的最大字节长度。服务端的 error_description 可能极长(甚至回显 refresh_token /
-// client_secret),原样拼进 err.Error() / 日志会泄露敏感信息或撑爆日志。
-// 完整文本仍可通过 ErrorMessage() / OAuthDescription 字段获取(errors.As)。
-const maxErrorDescLen = 512
-
-// truncateForLog 把字符串截断为不超过 max 字节,用于构造人类可读的错误消息。
-// 与 util.TruncateForError 语义一致,但 errors 包不能 import util(循环依赖)。
-func truncateForLog(s string, maxLen int) string {
-	if maxLen <= 0 {
-		maxLen = maxErrorDescLen
-	}
-	if len(s) <= maxLen {
-		return s
-	}
-	// 回退到完整 UTF-8 码点边界,避免切断多字节序列产生非法字符串。
-	for maxLen > 0 && !utf8.RuneStart(s[maxLen]) {
-		maxLen--
-	}
-	return s[:maxLen] + "...(truncated)"
-}
 
 // sensitiveValuePattern 匹配 OAuth2 参数赋值中的敏感值,形如
 // refresh_token=xxx / access_token:"xxx" / client_secret: xxx。
 // 捕获组 1 = 参数名,组 2 = 分隔符(=/:/空格),组 3 = 值。
 // 值截取到下一个分隔符或行尾,避免贪婪匹配吞掉整个 description。
 var sensitiveValuePattern = regexp.MustCompile(
-	`(?i)(refresh_token|access_token|id_token|client_secret|client_assertion|assertion|code|token|password|secret)(\s*[=:]\s*)([^\s&,"']+)`,
+	`(?i)(refresh[_-]?token|access[_-]?token|id[_-]?token|subject[_-]?token|actor[_-]?token|client[_-]?secret|client[_-]?assertion|private[_-]?key|authorization|assertion|code|token|password|secret)(["']?\s*[=:]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,"']+)`,
 )
 
 // jwtPattern 匹配 JWT token(以 eyJ 开头,base64url 字符),服务端可能在
 // error_description 中回显完整 token。
 var jwtPattern = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*`)
 
-// RedactDescription 在截断前对 error_description 做内容脱敏。
-// 仅按长度截断(512 字节)会让短 refresh_token(< 512 字节)被完整回显在 Error() 中,
-// 故先替换已知敏感参数的值和 JWT token 为 ***,再交给 truncateForLog 做长度截断。
-// 完整原文仍可通过 FullDescription() 取得。
-//
-// 导出供 oauth2 包在 5xx 路径复用:ServerError.Message 由调用方拼装,
-// 经此脱敏后与 4xx OAuth2Error.Error() 的脱敏口径一致(均先脱敏再截断)。
+// RedactDescription masks recognizable assignments and JWTs on a best-effort
+// basis. Arbitrary text can still contain secrets, so Error never includes it.
+// FullDescription exposes the original diagnostics for explicitly controlled use.
 func RedactDescription(s string) string {
 	s = jwtPattern.ReplaceAllString(s, "***")
 	s = sensitiveValuePattern.ReplaceAllString(s, "${1}${2}***")
@@ -79,17 +52,29 @@ type OAuth2Error struct {
 	requestId string
 }
 
-// Error 返回人类可读的错误信息（不包含 RawBody，避免敏感信息泄露或日志过长）。
-//
-// OAuthDescription 先经 redactDescription 替换敏感参数值与 JWT token,
-// 再截断到 maxErrorDescLen 字节;仅截断会让短 refresh_token(< 512 字节)
-// 被完整回显。完整文本通过 FullDescription() 获取。
+// Error returns a bounded summary without reflecting server descriptions or
+// bodies. Unknown error codes are omitted too: they are untrusted response data.
 func (e *OAuth2Error) Error() string {
-	base := fmt.Sprintf("[OAuth2 %s] (HTTP %d)", e.OAuthCode, e.HTTPStatus)
-	if e.OAuthDescription != "" {
-		base += ": " + truncateForLog(RedactDescription(e.OAuthDescription), maxErrorDescLen)
+	return fmt.Sprintf("[OAuth2 %s] (HTTP %d)", e.logCode(), e.HTTPStatus)
+}
+
+// String protects ordinary formatting of both pointers and copied values.
+func (e OAuth2Error) String() string { return (&e).Error() }
+
+// GoString omits raw descriptions, bodies, URIs and causes from Go-syntax output.
+func (e OAuth2Error) GoString() string { return e.String() }
+
+func (e *OAuth2Error) logCode() string {
+	switch e.OAuthCode {
+	case "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client",
+		"unsupported_grant_type", "unsupported_response_type", "invalid_scope",
+		"access_denied", "server_error", "temporarily_unavailable", "invalid_token",
+		"insufficient_scope", "authorization_pending", "slow_down", "expired_token",
+		"interaction_required", "login_required", "consent_required", "invalid_target":
+		return e.OAuthCode
+	default:
+		return constants.OAuth2Failed
 	}
-	return base
 }
 
 // ErrorCode 实现 IDaaSError 接口
@@ -108,9 +93,9 @@ func (e *OAuth2Error) ErrorMessage() string {
 	return e.RawBody
 }
 
-// FullDescription 返回完整的 error_description,不受 Error() 的截断影响。
-// 调用方用 errors.As 拿到 *OAuth2Error 后可取完整文本用于结构化日志/排查,
-// 而 Error() 仅用于人类可读的简短消息。
+// FullDescription returns the original error_description, omitted from Error().
+// This diagnostic text may contain credentials; do not write it to logs.
+// Error() is the safe summary for routine logging.
 func (e *OAuth2Error) FullDescription() string {
 	return e.OAuthDescription
 }

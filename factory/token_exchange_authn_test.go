@@ -56,7 +56,7 @@ func (c *requestCapturingHttpClient) ExecuteContext(_ context.Context, req *doma
 	c.mu.Unlock()
 	return &domain.HttpResponse{
 		StatusCode: 200,
-		Body:       []byte(`{"access_token":"at","token_type":"Bearer","expires_in":3600}`),
+		Body:       []byte(`{"issued_token_type":"urn:ietf:params:oauth:token-type:access_token","access_token":"at","token_type":"Bearer","expires_in":3600}`),
 	}, nil
 }
 
@@ -82,10 +82,22 @@ func (c *requestCapturingHttpClient) last(t *testing.T) capturedRequest {
 func setupExchangeFactory(t *testing.T, cfg *config.IDaaSClientConfig) (*IDaaSCredentialProviderFactory, *requestCapturingHttpClient) {
 	t.Helper()
 	f := GetInstance()
+	capture := &requestCapturingHttpClient{}
+	capture.metadata = func(req *domain.HttpRequest) *domain.HttpResponse {
+		if req.URL == cfg.TokenEndpoint {
+			return nil
+		}
+		if cfg.AuthnConfiguration.ClientDeployEnvironment == enums.ClientDeployEnvironmentAzureVm {
+			return &domain.HttpResponse{StatusCode: 200, Body: []byte(`{"access_token":"azure-warmup","expires_in":"3600"}`)}
+		}
+		return &domain.HttpResponse{StatusCode: 200, Body: []byte("warmup-metadata")}
+	}
+	f.WithHttpClient(capture)
 	if err := f.Initialize(cfg); err != nil {
 		t.Fatalf("Initialize failed: %v", err)
 	}
-	capture := &requestCapturingHttpClient{}
+	capture.metadata = nil
+	capture.requests = nil
 	f.mu.Lock()
 	f.httpClient = capture
 	f.providers = make(map[string]provider.IDaaSCredentialProvider)
@@ -122,6 +134,7 @@ func assertExchangeFields(t *testing.T, form url.Values, wantScope string) {
 // 并用 jwt-bearer client_assertion 认证客户端（与 Java 一致）。修复前 factory 直接拒绝。
 func TestTokenExchange_PrivateKeyJwt(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 	generatePrivateKeyEnv(t, "TEST_EXCHANGE_PK")
 
@@ -152,6 +165,7 @@ func TestTokenExchange_PrivateKeyJwt(t *testing.T) {
 // 认证，secret 不得出现在 form 里。修复前 secret 以 client_secret_post 方式放进 form。
 func TestTokenExchange_ClientSecretBasic(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 	t.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "test_secret")
 
@@ -172,17 +186,17 @@ func TestTokenExchange_ClientSecretBasic(t *testing.T) {
 	assertExchangeFields(t, got.form, cfg.Scope)
 }
 
-// TestTokenExchange_ClientSecretBasic_Rfc6749FormUrlencode 回归 P3 / RFC 6749 §2.3.1:
-// client_id 与 client_secret 在拼接前必须各自做 application/x-www-form-urlencoded 编码。
-// 含 ':' / '+' / 空格等特殊字符的凭证若不做编码,基本头会被 ':' 截断或被 + 误解析。
-func TestTokenExchange_ClientSecretBasic_Rfc6749FormUrlencode(t *testing.T) {
+// TestTokenExchange_ClientSecretBasic_RawUTF8 verifies EIAM's raw UTF-8 Basic
+// contract: base64(client_id + ":" + client_secret), without form escaping.
+func TestTokenExchange_ClientSecretBasic_RawUTF8(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
-	// secret 含需要编码的字符:冒号会与 basic 头的分隔符冲突,+ 在 form-urlencoded 里是空格。
+	// Preserve punctuation literally in the decoded Basic payload.
 	t.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "p:ss+word=1")
 
 	cfg := validTestConfig()
-	// clientId 也含特殊字符,验证两端都被编码而非只编码 secret。
+	// Exercise special characters in both fields.
 	cfg.ClientId = "app+user:special"
 	cfg.AuthnConfiguration.AuthnMethod = enums.TokenAuthnMethodClientSecretBasic
 	f, capture := setupExchangeFactory(t, cfg)
@@ -190,26 +204,25 @@ func TestTokenExchange_ClientSecretBasic_Rfc6749FormUrlencode(t *testing.T) {
 	exchange(t, f, "", provider.TokenExchangeRequest{SubjectToken: "subject-at"})
 
 	got := capture.last(t)
-	// 期望:对 id 和 secret 各自 QueryEscape 后再拼接,再 base64。
+	// Encode the raw concatenated UTF-8 bytes.
 	want := "Basic " + base64.StdEncoding.EncodeToString(
-		[]byte(url.QueryEscape("app+user:special")+":"+url.QueryEscape("p:ss+word=1")))
+		[]byte("app+user:special"+":"+"p:ss+word=1"))
 	if h := got.headers["Authorization"]; h != want {
-		t.Errorf("Authorization = %q, want %q (RFC 6749 §2.3.1 form-urlencoded)", h, want)
+		t.Errorf("Authorization = %q, want %q (EIAM raw UTF-8 Basic)", h, want)
 	}
-	// 解码 base64 后,payload 里应保留各自身份的 form-urlencoded 形式
-	// (id 与 secret 各自被编码,而非整体裸拼接)。
+	// Decoding must reproduce the original bytes.
 	raw := got.headers["Authorization"]
 	b64 := strings.TrimPrefix(raw, "Basic ")
 	decoded, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil {
 		t.Fatalf("decode basic header: %v", err)
 	}
-	if wantDecoded := url.QueryEscape("app+user:special") + ":" + url.QueryEscape("p:ss+word=1"); string(decoded) != wantDecoded {
+	if wantDecoded := "app+user:special" + ":" + "p:ss+word=1"; string(decoded) != wantDecoded {
 		t.Errorf("decoded basic payload = %q, want %q", string(decoded), wantDecoded)
 	}
-	// 裸 '+' 必须被编码成 %2B(否则 form-urlencoded 里 '+' 等同于空格)。
-	if strings.Contains(string(decoded), "+") {
-		t.Errorf("found unescaped '+' in decoded basic payload: %q", string(decoded))
+	// A literal '+' remains '+', rather than becoming '%2B'.
+	if !strings.Contains(string(decoded), "+") {
+		t.Errorf("missing literal '+' in decoded basic payload: %q", string(decoded))
 	}
 }
 
@@ -217,6 +230,7 @@ func TestTokenExchange_ClientSecretBasic_Rfc6749FormUrlencode(t *testing.T) {
 // 而不是把明文 secret 放进 form。
 func TestTokenExchange_ClientSecretJwt(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 	t.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "test_secret_that_is_long_enough_for_hs256")
 
@@ -243,6 +257,7 @@ func TestTokenExchange_ClientSecretJwt(t *testing.T) {
 //   - req.Scope 为空时使用 provider 绑定的 scope，ByScope("") 绑定 config.Scope。
 func TestTokenExchange_ReadsSecretPerRequestAndBindsScope(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 	t.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "secret-1")
 
@@ -308,6 +323,7 @@ func assertFederatedAssertion(t *testing.T, form url.Values, wantType, wantAsser
 // 并携带 client_x509 / client_x509_chain / federated credential name（与 machine PCA 路径一致）。
 func TestTokenExchange_PCA(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 	generatePrivateKeyEnv(t, "TEST_EXCHANGE_PCA_PK")
 
@@ -339,6 +355,7 @@ func TestTokenExchange_PCA(t *testing.T) {
 // 先经 IMDSv2 拿 metadata token、再取 attested document，作为 pkcs7-bearer assertion 发送。
 func TestTokenExchange_Pkcs7Ecs(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()
@@ -374,6 +391,7 @@ func TestTokenExchange_Pkcs7Ecs(t *testing.T) {
 // token 每次请求时读取，文件轮换后无需重建 provider。
 func TestTokenExchange_OidcComputer(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 	tokenFile := filepath.Join(t.TempDir(), "oidc-token")
 	if err := os.WriteFile(tokenFile, []byte("oidc-token-1"), 0o600); err != nil {
@@ -405,6 +423,7 @@ func TestTokenExchange_OidcComputer(t *testing.T) {
 // PUT 拿 metadata token，再带 token GET PKCS7 签名，作为 pkcs7-bearer assertion 发送。
 func TestTokenExchange_Pkcs7AwsEc2(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()
@@ -419,7 +438,7 @@ func TestTokenExchange_Pkcs7AwsEc2(t *testing.T) {
 		case constants.Ec2MetadataServiceUrl:
 			ttlHeader = req.Headers[constants.HeaderXAwsEc2MetadataTokenTtlSeconds]
 			return &domain.HttpResponse{StatusCode: 200, Body: []byte("ec2-imds-token")}
-		case constants.Ec2Pkcs7Url:
+		case "http://169.254.169.254/latest/dynamic/instance-identity/rsa2048":
 			docRequestToken = req.Headers[constants.HeaderXAwsEc2MetadataToken]
 			return &domain.HttpResponse{StatusCode: 200, Body: []byte("ec2-pkcs7-sig")}
 		}
@@ -443,6 +462,7 @@ func TestTokenExchange_Pkcs7AwsEc2(t *testing.T) {
 // 指向的文件读取 service account token，作为 id-token-bearer assertion 发送。
 func TestTokenExchange_OidcKubernetes(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 	tokenFile := filepath.Join(t.TempDir(), "sa-token")
 	if err := os.WriteFile(tokenFile, []byte("k8s-sa-token"), 0o600); err != nil {
@@ -468,6 +488,7 @@ func TestTokenExchange_OidcKubernetes(t *testing.T) {
 // audience 为 issuer 的 origin，请求必须带 Metadata-Flavor: Google。
 func TestTokenExchange_OidcGoogleVm(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()
@@ -500,6 +521,7 @@ func TestTokenExchange_OidcGoogleVm(t *testing.T) {
 // （JSON 响应中的 access_token），请求必须带 Metadata: true。
 func TestTokenExchange_OidcAzureVm(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()
@@ -517,7 +539,7 @@ func TestTokenExchange_OidcAzureVm(t *testing.T) {
 		metadataHeader = req.Headers[constants.HeaderMetadata]
 		return &domain.HttpResponse{
 			StatusCode: 200,
-			Body:       []byte(`{"access_token":"azure-id-token","expires_in":"3600","token_type":"Bearer"}`),
+			Body:       []byte(`{"issued_token_type":"urn:ietf:params:oauth:token-type:access_token","access_token":"azure-id-token","expires_in":"3600","token_type":"Bearer"}`),
 		}
 	}
 
@@ -535,6 +557,7 @@ func TestTokenExchange_OidcAzureVm(t *testing.T) {
 // ExchangeToken 返回错误，且不会带着缺失的 assertion 去请求 token endpoint。
 func TestTokenExchange_FederatedCredentialFetchFailure(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()

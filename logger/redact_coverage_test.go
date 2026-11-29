@@ -29,12 +29,12 @@ func TestRedact_ShortString(t *testing.T) {
 	}
 }
 
-// TestRedact_LongString 长字符串截取前 6 字符。
+// TestRedact_LongString 长字符串同样不保留明文前缀。
 func TestRedact_LongString(t *testing.T) {
 	s := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.payload.signature"
 	got := Redact(s)
-	if !strings.HasPrefix(got, "eyJhbG") {
-		t.Errorf("Redact long string = %q, should start with first 6 chars", got)
+	if strings.Contains(got, "eyJhbG") {
+		t.Errorf("Redact long string leaked a plaintext prefix: %q", got)
 	}
 	if !strings.Contains(got, "len=") {
 		t.Errorf("Redact = %q, should contain len", got)
@@ -58,14 +58,13 @@ func TestRedact_ExactSixChars(t *testing.T) {
 	}
 }
 
-// TestRedact_MultibyteString 多字节字符的截取按 rune 计。
+// TestRedact_MultibyteString 多字节字符只报告字节长度。
 func TestRedact_MultibyteString(t *testing.T) {
 	// 8 个中文字符，每个 3 字节
 	s := "中文测试字符串啊"
 	got := Redact(s)
-	// prefix 应是前 6 个 rune
-	if !strings.HasPrefix(got, "中文测试字符") {
-		t.Errorf("Redact multibyte = %q, should start with first 6 runes", got)
+	if got != "***(len=24)" {
+		t.Errorf("Redact multibyte = %q, want byte length only", got)
 	}
 }
 
@@ -79,12 +78,12 @@ func TestRedact_Deterministic(t *testing.T) {
 	}
 }
 
-// TestRedact_DifferentInputsDifferentHash 不同输入的 sha256 应不同。
-func TestRedact_DifferentInputsDifferentHash(t *testing.T) {
+// Equal-length secrets must not provide an offline candidate-verification oracle.
+func TestRedact_EqualLengthInputsIndistinguishable(t *testing.T) {
 	got1 := Redact("input-one")
 	got2 := Redact("input-two")
-	if got1 == got2 {
-		t.Error("Redact should produce different outputs for different inputs")
+	if got1 != got2 {
+		t.Error("equal-length secrets produced distinguishable summaries")
 	}
 }
 
@@ -95,8 +94,8 @@ func TestRedact_Format(t *testing.T) {
 	if !strings.Contains(got, "***(len=") {
 		t.Errorf("Redact = %q, should contain ***(len=", got)
 	}
-	if !strings.Contains(got, ",sha256=") {
-		t.Errorf("Redact = %q, should contain ,sha256=", got)
+	if strings.Contains(got, "sha256=") {
+		t.Errorf("Redact = %q, must not expose a credential digest", got)
 	}
 	if !strings.HasSuffix(got, ")") {
 		t.Errorf("Redact = %q, should end with )", got)
@@ -172,8 +171,8 @@ func TestRedactKV_SensitiveString(t *testing.T) {
 	if val == "eyJhbGciOiJSUzI1NiJ9.secret" {
 		t.Error("RedactKV should redact sensitive string value")
 	}
-	if !strings.HasPrefix(val, "eyJhbG") {
-		t.Errorf("RedactKV redacted value should start with prefix, got %q", val)
+	if strings.Contains(val, "eyJhbG") {
+		t.Errorf("RedactKV leaked a plaintext prefix: %q", val)
 	}
 }
 
@@ -188,8 +187,8 @@ func TestRedactKV_SensitiveStringer(t *testing.T) {
 	if val == "super-secret-value" {
 		t.Error("RedactKV should redact Stringer value")
 	}
-	if !strings.Contains(val, "sha256=") {
-		t.Errorf("RedactKV redacted Stringer value should contain sha256, got %q", val)
+	if val != "***(len=18)" {
+		t.Errorf("RedactKV Stringer should report length only, got %q", val)
 	}
 }
 

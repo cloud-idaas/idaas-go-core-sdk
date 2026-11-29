@@ -11,6 +11,7 @@ import (
 // TestCreateCredentialProvider_NotInitialized 回归：未初始化时返回 NotInit 错误而不是 nil 解引用 panic。
 func TestCreateCredentialProvider_NotInitialized(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	_, err := GetInstance().CreateCredentialProvider()
@@ -23,6 +24,7 @@ func TestCreateCredentialProvider_NotInitialized(t *testing.T) {
 // 命中同一个 token exchange provider。
 func TestTokenExchangeProvider_EmptyScopeSharesDefaultKey(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()
@@ -46,6 +48,7 @@ func TestTokenExchangeProvider_EmptyScopeSharesDefaultKey(t *testing.T) {
 // 不会出现后到者覆盖已登记 provider 缓存的情况。
 func TestInitialize_ConcurrentFirstWins(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	f := GetInstance()

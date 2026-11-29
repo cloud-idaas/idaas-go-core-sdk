@@ -15,6 +15,7 @@ import (
 // TestInit_FromSinglePath 验证从单个配置文件路径初始化
 func TestInit_FromSinglePath(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	dir := t.TempDir()
@@ -28,6 +29,7 @@ func TestInit_FromSinglePath(t *testing.T) {
 		"clientId": "init_cid",
 		"idaasInstanceId": "init_iid",
 		"issuer": "https://init.example.com/oauth2",
+		"scope": "api://test.example.com|read",
 		"tokenEndpoint": "https://init.example.com/oauth2/token",
 		"scope": "api://init|read",
 		"authnConfiguration": {
@@ -54,6 +56,7 @@ func TestInit_FromSinglePath(t *testing.T) {
 // TestInit_NoPaths_FailsHard 验证无路径且无配置文件时返回错误
 func TestInit_NoPaths_FailsHard(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	os.Unsetenv("CLOUD_IDAAS_CONFIG_PATH")
@@ -72,6 +75,7 @@ func TestInit_NoPaths_FailsHard(t *testing.T) {
 // TestInit_MultiplePaths_FirstSucceeds 验证多路径时第一个成功加载生效
 func TestInit_MultiplePaths_FirstSucceeds(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	os.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "test_secret")
@@ -84,6 +88,7 @@ func TestInit_MultiplePaths_FirstSucceeds(t *testing.T) {
 		"clientId": "multi_cid",
 		"idaasInstanceId": "multi_iid",
 		"issuer": "https://multi.example.com/oauth2",
+		"scope": "api://test.example.com|read",
 		"tokenEndpoint": "https://multi.example.com/oauth2/token",
 		"authnConfiguration": {
 			"authnMethod": "client_secret_post",
@@ -107,6 +112,7 @@ func TestInit_MultiplePaths_FirstSucceeds(t *testing.T) {
 // TestInit_Idempotent 验证已初始化时再次 Init 返回 nil
 func TestInit_Idempotent(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()
@@ -122,6 +128,7 @@ func TestInit_Idempotent(t *testing.T) {
 // TestGetIDaaSCredentialProvider_NotInitialized 验证未初始化时返回错误
 func TestGetIDaaSCredentialProvider_NotInitialized(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	_, err := GetIDaaSCredentialProvider()
@@ -133,6 +140,7 @@ func TestGetIDaaSCredentialProvider_NotInitialized(t *testing.T) {
 // TestGetIDaaSCredentialProvider_Initialized 验证初始化后可获取 provider
 func TestGetIDaaSCredentialProvider_Initialized(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	os.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "test_secret")
@@ -155,6 +163,7 @@ func TestGetIDaaSCredentialProvider_Initialized(t *testing.T) {
 // TestGetIDaaSCredentialProviderByScope_PackageFunc 验证包级函数
 func TestGetIDaaSCredentialProviderByScope_PackageFunc(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	os.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "test_secret")
@@ -177,6 +186,7 @@ func TestGetIDaaSCredentialProviderByScope_PackageFunc(t *testing.T) {
 // TestGetIDaaSTokenExchangeCredentialProvider_NotInitialized 验证未初始化时返回错误
 func TestGetIDaaSTokenExchangeCredentialProvider_NotInitialized(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	_, err := GetIDaaSTokenExchangeCredentialProvider()
@@ -188,6 +198,7 @@ func TestGetIDaaSTokenExchangeCredentialProvider_NotInitialized(t *testing.T) {
 // TestGetIDaaSTokenExchangeCredentialProvider_Success 验证成功获取
 func TestGetIDaaSTokenExchangeCredentialProvider_Success(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	os.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "exchange_secret")
@@ -210,6 +221,7 @@ func TestGetIDaaSTokenExchangeCredentialProvider_Success(t *testing.T) {
 // TestGetIDaaSTokenExchangeCredentialProviderByScope_PackageFunc 验证包级函数
 func TestGetIDaaSTokenExchangeCredentialProviderByScope_PackageFunc(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	os.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "exchange_secret")
@@ -232,6 +244,7 @@ func TestGetIDaaSTokenExchangeCredentialProviderByScope_PackageFunc(t *testing.T
 // TestGetIDaaSTokenExchangeCredentialProviderByScope_NotInitialized 验证未初始化时返回错误
 func TestGetIDaaSTokenExchangeCredentialProviderByScope_NotInitialized(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	_, err := GetIDaaSTokenExchangeCredentialProviderByScope("test")
@@ -243,6 +256,7 @@ func TestGetIDaaSTokenExchangeCredentialProviderByScope_NotInitialized(t *testin
 // TestCreateCredentialProvider_Success 验证已废弃方法仍可工作
 func TestCreateCredentialProvider_Success(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	os.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "test_secret")
@@ -266,6 +280,7 @@ func TestCreateCredentialProvider_Success(t *testing.T) {
 // TestCreateHumanProvider_Success 验证创建人类凭证提供者
 func TestCreateHumanProvider_Success(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()
@@ -291,6 +306,7 @@ func TestCreateHumanProvider_Success(t *testing.T) {
 // createHumanProvider 自身的防御性检查仍保留。
 func TestCreateHumanProvider_MissingDeviceAuthEndpoint(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()
@@ -316,6 +332,7 @@ func TestCreateHumanProvider_MissingDeviceAuthEndpoint(t *testing.T) {
 // 并取到 HUMAN provider（与 Java/Python 对齐）。
 func TestInitialize_HumanWithoutAuthnMethod(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()
@@ -340,6 +357,7 @@ func TestInitialize_HumanWithoutAuthnMethod(t *testing.T) {
 // TestInitialize_ClientWithoutAuthnMethod 回归：CLIENT 不设 authnMethod 仍在 Initialize 阶段失败。
 func TestInitialize_ClientWithoutAuthnMethod(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()
@@ -353,6 +371,7 @@ func TestInitialize_ClientWithoutAuthnMethod(t *testing.T) {
 // 而不是通过校验后在获取 provider 时报 UnsupportedIdentityType。
 func TestInitialize_EmptyIdentityTypeDefaultsToClient(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()
@@ -375,6 +394,7 @@ func TestInitialize_EmptyIdentityTypeDefaultsToClient(t *testing.T) {
 // TestTokenExchange_HumanWithoutAuthnMethod HUMAN 不设 authnMethod 时，token exchange 在获取阶段即报错。
 func TestTokenExchange_HumanWithoutAuthnMethod(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()
@@ -395,6 +415,7 @@ func TestTokenExchange_HumanWithoutAuthnMethod(t *testing.T) {
 // TestCreateTokenExchangeProviderByScope_Success 验证成功创建 token exchange provider
 func TestCreateTokenExchangeProviderByScope_Success(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	os.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "exchange_secret")
@@ -418,6 +439,7 @@ func TestCreateTokenExchangeProviderByScope_Success(t *testing.T) {
 // TestCreateTokenExchangeProviderByScope_NotInitialized 验证未初始化时返回错误
 func TestCreateTokenExchangeProviderByScope_NotInitialized(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	f := GetInstance()
@@ -430,6 +452,7 @@ func TestCreateTokenExchangeProviderByScope_NotInitialized(t *testing.T) {
 // TestCreateTokenExchangeProviderByScope_PluginNotSupported 验证 PLUGIN 方式不支持 token exchange
 func TestCreateTokenExchangeProviderByScope_PluginNotSupported(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()
@@ -451,10 +474,11 @@ func TestCreateTokenExchangeProviderByScope_PluginNotSupported(t *testing.T) {
 // ExchangeToken 返回 ClientSecretNotFound。secret 按请求读取，创建 provider 时不检查。
 func TestCreateTokenExchangeProviderByScope_MissingClientSecret(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
-	// Don't set the env var
-	os.Unsetenv("CLOUD_IDAAS_CLIENT_SECRET")
+	// Initialization now requires a working credential. Remove it before exchange.
+	t.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "initial-secret")
 
 	cfg := validTestConfig()
 	f := GetInstance()
@@ -462,6 +486,7 @@ func TestCreateTokenExchangeProviderByScope_MissingClientSecret(t *testing.T) {
 		t.Fatalf("Initialize failed: %v", err)
 	}
 
+	os.Unsetenv("CLOUD_IDAAS_CLIENT_SECRET")
 	p, err := f.createTokenExchangeProviderByScope("test")
 	if err != nil {
 		t.Fatalf("createTokenExchangeProviderByScope failed: %v", err)
@@ -476,6 +501,7 @@ func TestCreateTokenExchangeProviderByScope_MissingClientSecret(t *testing.T) {
 // token exchange provider (与 Java 一致；PLUGIN 仍被拒绝，见上方用例)。
 func TestCreateTokenExchangeProviderByScope_PrivateKeyJwtSupported(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	cfg := validTestConfig()
@@ -494,6 +520,7 @@ func TestCreateTokenExchangeProviderByScope_PrivateKeyJwtSupported(t *testing.T)
 // TestCreateTokenExchangeProviderByScope_Caching 验证相同 scope 返回缓存的 provider
 func TestCreateTokenExchangeProviderByScope_Caching(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	os.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "exchange_secret")
@@ -521,6 +548,7 @@ func TestCreateTokenExchangeProviderByScope_Caching(t *testing.T) {
 // TestFactory_GetIDaaSTokenExchangeCredentialProviderByScope_Success 验证方法级别调用
 func TestFactory_GetIDaaSTokenExchangeCredentialProviderByScope_Success(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	os.Setenv("CLOUD_IDAAS_CLIENT_SECRET", "exchange_secret")

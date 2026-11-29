@@ -258,20 +258,18 @@ func TestStaticPrivateKeyProvider_GetCredential_RSA(t *testing.T) {
 	}
 }
 
-func TestStaticPrivateKeyProvider_GetCredential_ECDSA(t *testing.T) {
+func TestStaticPrivateKeyProvider_GetCredential_RejectsECDSA(t *testing.T) {
 	mock := &mockAuthHttpClient{
 		executeFn: func(req *domain.HttpRequest) (*domain.HttpResponse, error) {
-			return &domain.HttpResponse{StatusCode: 200, Body: makeAuthTokenResponseBody(authTestTokenValue)}, nil
+			t.Fatal("unsupported private_key_jwt key reached HTTP")
+			return nil, nil
 		},
 	}
 	ecKey := generateAuthECDSAPrivateKey(t)
 	p := NewStaticPrivateKeyAssertionProvider("cid", ecKey, "https://token.example.com", "read", mock)
 	cred, err := p.GetCredential()
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if cred.GetAccessToken() != authTestTokenValue {
-		t.Errorf("unexpected token: %s", cred.GetAccessToken())
+	if err == nil || cred != nil {
+		t.Fatal("PRIVATE_KEY_JWT accepted an EC key")
 	}
 }
 

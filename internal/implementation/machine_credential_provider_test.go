@@ -50,6 +50,7 @@ func makeTokenResponseBody(tokenVal string) []byte {
 	var resp credential.IDaaSTokenResponse
 	resp.AccessToken = tokenVal
 	resp.TokenType = "Bearer"
+	resp.IssuedTokenType = "urn:ietf:params:oauth:token-type:access_token"
 	resp.ExpiresIn = 3600
 	resp.Scope = "read"
 	b, _ := json.Marshal(&resp)
@@ -319,8 +320,8 @@ type mockPluginProvider struct {
 
 func (m *mockPluginProvider) GetName() string { return m.name }
 
-func (m *mockPluginProvider) GetIDaaSCredential(scope string) (credential.IDaaSCredential, error) {
-	return &mockTestCredential{accessToken: "plugin-token"}, nil
+func (m *mockPluginProvider) GetIDaaSCredential(scope string) (*credential.IDaaSTokenResponse, error) {
+	return &credential.IDaaSTokenResponse{AccessToken: "plugin-token", TokenType: "Bearer", ExpiresIn: 3600}, nil
 }
 
 func TestLoadPrivateKeyFromEnv_NoEnvVarName(t *testing.T) {

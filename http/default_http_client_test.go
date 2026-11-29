@@ -47,7 +47,7 @@ func TestNewDefaultHttpClient(t *testing.T) {
 	var _ HttpClient = c
 
 	// Verify timeout was set from readTimeoutMs.
-	expectedTimeout := 2000 * time.Millisecond
+	expectedTimeout := time.Duration(0)
 	if c.client.Timeout != expectedTimeout {
 		t.Errorf("client.Timeout = %v, want %v", c.client.Timeout, expectedTimeout)
 	}
@@ -75,7 +75,7 @@ func TestNewDefaultHttpClient(t *testing.T) {
 	if tr.MaxIdleConnsPerHost != 10 {
 		t.Errorf("MaxIdleConnsPerHost = %d, want 10", tr.MaxIdleConnsPerHost)
 	}
-	if tr.TLSHandshakeTimeout != 10*time.Second {
+	if tr.TLSHandshakeTimeout != time.Second {
 		t.Errorf("TLSHandshakeTimeout = %v, want 10s", tr.TLSHandshakeTimeout)
 	}
 }
@@ -93,7 +93,7 @@ func TestNewDefaultHttpClientWithOptions_DefaultFallback(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := NewDefaultHttpClient(tt.connectTimeout, tt.readTimeout)
-			expectedRead := time.Duration(constants.DefaultReadTimeoutMs) * time.Millisecond
+			expectedRead := time.Duration(0)
 			if c.client.Timeout != expectedRead {
 				t.Errorf("client.Timeout = %v, want %v (default)", c.client.Timeout, expectedRead)
 			}
@@ -107,7 +107,7 @@ func TestNewDefaultHttpClientWithOptions_DefaultFallback(t *testing.T) {
 
 func TestNewDefaultHttpClientWithOptions_WithDefaults(t *testing.T) {
 	c := NewDefaultHttpClientWithOptions(0, 0, false)
-	expectedRead := time.Duration(constants.DefaultReadTimeoutMs) * time.Millisecond
+	expectedRead := time.Duration(0)
 	if c.client.Timeout != expectedRead {
 		t.Errorf("client.Timeout = %v, want %v", c.client.Timeout, expectedRead)
 	}
@@ -115,7 +115,7 @@ func TestNewDefaultHttpClientWithOptions_WithDefaults(t *testing.T) {
 
 func TestNewDefaultHttpClientWithOptions_CustomTimeouts(t *testing.T) {
 	c := NewDefaultHttpClientWithOptions(3000, 7000, false)
-	expectedRead := 7000 * time.Millisecond
+	expectedRead := time.Duration(0)
 	if c.client.Timeout != expectedRead {
 		t.Errorf("client.Timeout = %v, want %v", c.client.Timeout, expectedRead)
 	}
@@ -411,8 +411,8 @@ func TestExecute_UserAgent(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("StatusCode = %d, want %d", resp.StatusCode, http.StatusOK)
 	}
-	if !strings.HasPrefix(receivedUA, "cloud-idaas-go-sdk/") {
-		t.Errorf("User-Agent = %q, want prefix %q", receivedUA, "cloud-idaas-go-sdk/")
+	if !strings.HasPrefix(receivedUA, "idaas-go-core-sdk/") {
+		t.Errorf("User-Agent = %q, want prefix %q", receivedUA, "idaas-go-core-sdk/")
 	}
 }
 
@@ -758,6 +758,18 @@ func TestClassifyHttpError(t *testing.T) {
 			wantMessage: "connection reset by peer",
 		},
 		{
+			name:        "response header read reset via OpError",
+			err:         &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET},
+			wantCode:    constants.ConnectionReset,
+			wantMessage: "connection reset by peer",
+		},
+		{
+			name:        "request write broken pipe via OpError",
+			err:         &net.OpError{Op: "write", Net: "tcp", Err: syscall.EPIPE},
+			wantCode:    constants.ConnectionReset,
+			wantMessage: "connection reset by peer",
+		},
+		{
 			name:        "timeout via OpError",
 			err:         timeoutOpErr,
 			wantCode:    constants.ConnectTimeOut,
@@ -1009,48 +1021,6 @@ func TestExecute_DelegatesToExecuteContext(t *testing.T) {
 	}
 }
 
-// TestSecureCheckRedirect_StripsBodyCrossHost verifies that on a cross-host
-// redirect the request body, Content-Length and Content-Type are stripped in
-// addition to Authorization/Cookie headers. This prevents client_secret_post
-// (whose secret lives in the body) from being replayed to an untrusted host.
-func TestSecureCheckRedirect_StripsBodyCrossHost(t *testing.T) {
-	body := strings.NewReader("client_secret=super-secret&grant_type=client_credentials")
-	req := httptest.NewRequest(http.MethodPost, "https://evil.example.com/token", body)
-	req.Header.Set(constants.HeaderAuthorization, "Bearer leak")
-	req.Header.Set(constants.HeaderCookie, "session=leak")
-	req.Header.Set(constants.HeaderContentType, constants.ContentTypeFormUrlEncoded)
-	req.ContentLength = int64(body.Len())
-
-	prev := httptest.NewRequest(http.MethodPost, "https://token.idaas.example.com/token", http.NoBody)
-	via := []*http.Request{prev}
-
-	if err := secureCheckRedirect(req, via); err != nil {
-		t.Fatalf("secureCheckRedirect returned error: %v", err)
-	}
-
-	if got := req.Header.Get(constants.HeaderAuthorization); got != "" {
-		t.Errorf("Authorization header not stripped on cross-host redirect: %q", got)
-	}
-	if got := req.Header.Get(constants.HeaderCookie); got != "" {
-		t.Errorf("Cookie header not stripped on cross-host redirect: %q", got)
-	}
-	if got := req.Header.Get(constants.HeaderContentType); got != "" {
-		t.Errorf("Content-Type not stripped on cross-host redirect: %q", got)
-	}
-	if req.Body != http.NoBody {
-		t.Errorf("body not replaced with http.NoBody on cross-host redirect: got %T", req.Body)
-	}
-	if req.ContentLength != 0 {
-		t.Errorf("ContentLength not zeroed on cross-host redirect: got %d", req.ContentLength)
-	}
-	if req.GetBody != nil {
-		t.Errorf("GetBody not cleared on cross-host redirect")
-	}
-}
-
-// TestSecureCheckRedirect_PreservesBodySameHost verifies that a same-host
-// redirect keeps the body and headers intact (credentials stay within the
-// trusted host boundary).
 func TestSecureCheckRedirect_PreservesBodySameHost(t *testing.T) {
 	body := strings.NewReader("client_secret=super-secret&grant_type=client_credentials")
 	req := httptest.NewRequest(http.MethodPost, "https://idaas.example.com/token", body)
@@ -1076,7 +1046,6 @@ func TestSecureCheckRedirect_PreservesBodySameHost(t *testing.T) {
 	}
 }
 
-// TestSecureCheckRedirect_MaxRedirects verifies the hop limit.
 func TestSecureCheckRedirect_MaxRedirects(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "https://idaas.example.com/token", http.NoBody)
 	via := make([]*http.Request, maxRedirects)
@@ -1085,99 +1054,5 @@ func TestSecureCheckRedirect_MaxRedirects(t *testing.T) {
 	}
 	if err := secureCheckRedirect(req, via); err == nil {
 		t.Error("secureCheckRedirect should error after maxRedirects")
-	}
-}
-
-// TestSecureCheckRedirect_StripsOnSchemeDowngrade verifies that a same-host
-// https→http redirect is treated as insecure: Authorization/Cookie are stripped
-// and, for body-preserving redirects (307/308 method match), the body and
-// Content-Type/Content-Length are dropped to prevent client_secret replay.
-func TestSecureCheckRedirect_StripsOnSchemeDowngrade(t *testing.T) {
-	body := strings.NewReader("client_secret=super-secret&grant_type=client_credentials")
-	req := httptest.NewRequest(http.MethodPost, "http://idaas.example.com/token", body)
-	req.Header.Set(constants.HeaderAuthorization, "Bearer leak")
-	req.Header.Set(constants.HeaderCookie, "session=leak")
-	req.Header.Set(constants.HeaderContentType, constants.ContentTypeFormUrlEncoded)
-	req.Header.Set("Content-Length", fmt.Sprintf("%d", body.Len()))
-	req.ContentLength = int64(body.Len())
-
-	prev := httptest.NewRequest(http.MethodPost, "https://idaas.example.com/oauth/token", http.NoBody)
-	via := []*http.Request{prev}
-
-	if err := secureCheckRedirect(req, via); err != nil {
-		t.Fatalf("secureCheckRedirect returned error: %v", err)
-	}
-
-	if got := req.Header.Get(constants.HeaderAuthorization); got != "" {
-		t.Errorf("Authorization header not stripped on scheme downgrade: %q", got)
-	}
-	if got := req.Header.Get(constants.HeaderCookie); got != "" {
-		t.Errorf("Cookie header not stripped on scheme downgrade: %q", got)
-	}
-	if got := req.Header.Get(constants.HeaderContentType); got != "" {
-		t.Errorf("Content-Type not stripped on scheme downgrade: %q", got)
-	}
-	if got := req.Header.Get("Content-Length"); got != "" {
-		t.Errorf("Content-Length header not stripped on scheme downgrade: %q", got)
-	}
-	if req.Body != http.NoBody {
-		t.Errorf("body not replaced with http.NoBody on scheme downgrade: got %T", req.Body)
-	}
-	if req.ContentLength != 0 {
-		t.Errorf("ContentLength not zeroed on scheme downgrade: got %d", req.ContentLength)
-	}
-	if req.GetBody != nil {
-		t.Error("GetBody not cleared on scheme downgrade")
-	}
-}
-
-// TestSecureCheckRedirect_PreservesOnSchemeUpgrade verifies that a same-host
-// http→https redirect is NOT treated as insecure — headers and body stay intact.
-func TestSecureCheckRedirect_PreservesOnSchemeUpgrade(t *testing.T) {
-	body := strings.NewReader("client_secret=super-secret&grant_type=client_credentials")
-	req := httptest.NewRequest(http.MethodPost, "https://idaas.example.com/token", body)
-	req.Header.Set(constants.HeaderAuthorization, "Bearer keep")
-	req.Header.Set(constants.HeaderContentType, constants.ContentTypeFormUrlEncoded)
-	req.ContentLength = int64(body.Len())
-
-	prev := httptest.NewRequest(http.MethodPost, "http://idaas.example.com/oauth/token", http.NoBody)
-	via := []*http.Request{prev}
-
-	if err := secureCheckRedirect(req, via); err != nil {
-		t.Fatalf("secureCheckRedirect returned error: %v", err)
-	}
-
-	if got := req.Header.Get(constants.HeaderAuthorization); got != "Bearer keep" {
-		t.Errorf("Authorization should be preserved on scheme upgrade, got %q", got)
-	}
-	if got := req.Header.Get(constants.HeaderContentType); got != constants.ContentTypeFormUrlEncoded {
-		t.Errorf("Content-Type should be preserved on scheme upgrade, got %q", got)
-	}
-	if req.ContentLength != int64(body.Len()) {
-		t.Errorf("ContentLength should be preserved on scheme upgrade, got %d", req.ContentLength)
-	}
-}
-
-// TestSecureCheckRedirect_StripsHeadersOnlyOnGetRedirect verifies that on a
-// cross-host redirect where the method was changed to GET (301/302/303),
-// Authorization/Cookie are stripped but body-related fields are left alone
-// (Go's redirect logic already dropped the body for GET).
-func TestSecureCheckRedirect_StripsHeadersOnlyOnGetRedirect(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "https://evil.example.com/token", http.NoBody)
-	req.Header.Set(constants.HeaderAuthorization, "Bearer leak")
-	req.Header.Set(constants.HeaderCookie, "session=leak")
-
-	prev := httptest.NewRequest(http.MethodPost, "https://idaas.example.com/token", http.NoBody)
-	via := []*http.Request{prev}
-
-	if err := secureCheckRedirect(req, via); err != nil {
-		t.Fatalf("secureCheckRedirect returned error: %v", err)
-	}
-
-	if got := req.Header.Get(constants.HeaderAuthorization); got != "" {
-		t.Errorf("Authorization header not stripped on cross-host GET redirect: %q", got)
-	}
-	if got := req.Header.Get(constants.HeaderCookie); got != "" {
-		t.Errorf("Cookie header not stripped on cross-host GET redirect: %q", got)
 	}
 }

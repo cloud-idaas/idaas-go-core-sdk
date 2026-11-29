@@ -1,7 +1,9 @@
 package config
 
 import (
+	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
+	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
 )
 
 // 注意：阿里云 IDaaS 官方配置规范中**没有顶层 deployEnvironment 字段**。
@@ -23,29 +25,18 @@ type IDaaSClientConfig struct {
 	// AllowInsecureEndpoint 逃生门：允许 http:// 端点。
 	// 默认 false——所有端点必须 https，明文链路会让 Bearer token / client_secret 裸奔。
 	// 设为 true 时：validator 不再拒绝 http:// 端点，但**每次 init 打 WARN**，
-	// 且 normalizeEndpoints 仍会尝试 http→https 升级（升级后 https 的不受影响）。
+	// 显式 http:// 端点保持 HTTP，裸 hostname 仍补全为 https://。
 	// 仅限本地联调 / 自签名内网环境使用，生产环境必须保持 false。
 	AllowInsecureEndpoint bool `json:"allowInsecureEndpoint,omitempty"`
 
 	Scope string `json:"scope,omitempty"`
 
-	// Experimental: StaleValueBehavior 控制 cache 进入 stale 窗口后的取值策略。
-	// beta 阶段已实际接入(非 GA 预留):supplier GetWithContext 的 stale/expired 分支
-	// 直接消费此枚举。语义可能在 GA 前调整(如 BLOCK 退避窗口策略,见),故标 Experimental。
-	// - BLOCK :expired 阶段不返回旧值(退避窗内返 ErrRefreshInBackoff,窗外同步刷新)
-	// - ALLOW :直接返回旧值,后台不刷新(牺牲一致性换可用性)
-	// - REFRESH:同步刷新,失败后返回旧值(默认,平衡可用性与一致性)
-	// 空值回退 REFRESH,与 beta 阶段各 provider 的硬编码默认一致,向后兼容。
+	// StaleValueBehavior is a legacy policy alias: BLOCK maps to STRICT;
+	// ALLOW and REFRESH map to LENIENT. Conflicting explicit policies are errors.
 	StaleValueBehavior enums.StaleValueBehavior `json:"staleValueBehavior,omitempty"`
 
-	// —— GA 扩展点预留 ——
-	//
-	// 以下字段 beta 阶段仅解析(parsable)、不启用(enabled=false 的等价行为),
-	// 配置中出现未知值不报错(validator 不校验取值合法性),保持向前兼容。
-	// GA 阶段接入实际行为时再补 Validate。StaleValueBehavior 不在此列(已 beta 接入,见上)。
-
-	// FailureMode 控制刷新失败时的降级行为(FAIL_FAST / FAIL_OPEN / FAIL_CLOSED)。
-	// beta 阶段:解析后忽略;GA 阶段接入实际降级行为时会映射到 supplier 的 StaleValueBehavior。
+	// FailureMode defaults to LENIENT. STRICT returns refresh errors; LENIENT may
+	// return a still-valid cached token. Expired tokens are never returned.
 	FailureMode enums.FailureMode `json:"failureMode,omitempty"`
 
 	// MetricsEnabled 是否开启 SDK 内部指标上报。
@@ -55,4 +46,52 @@ type IDaaSClientConfig struct {
 	// LogLevel 覆盖 SDK 内部日志级别(DEBUG / INFO / WARN / ERROR)。
 	// beta 阶段:解析后忽略,日志级别由接入方注入的 Logger 自行控制。
 	LogLevel string `json:"logLevel,omitempty"`
+}
+
+// EffectiveFailureMode maps legacy settings and rejects contradictory policies.
+func (c *IDaaSClientConfig) EffectiveFailureMode() (enums.FailureMode, error) {
+	mode := enums.FailureModeLenient
+	switch c.FailureMode {
+	case "", enums.FailureModeLenient, enums.FailureModeFailOpen:
+	case enums.FailureModeStrict, enums.FailureModeFailFast, enums.FailureModeFailClosed:
+		mode = enums.FailureModeStrict
+	default:
+		return "", errors.NewConfigError(constants.InvalidFailureMode, "failureMode must be STRICT or LENIENT (legacy FAIL_* aliases are supported)", nil)
+	}
+	if c.StaleValueBehavior != "" {
+		legacy := enums.FailureModeLenient
+		switch c.StaleValueBehavior {
+		case enums.StaleValueBehaviorBlock:
+			legacy = enums.FailureModeStrict
+		case enums.StaleValueBehaviorAllow, enums.StaleValueBehaviorRefresh:
+		default:
+			return "", errors.NewConfigError(constants.InvalidStaleValueBehavior, "unknown staleValueBehavior", nil)
+		}
+		if c.FailureMode != "" && mode != legacy {
+			return "", errors.NewConfigError(constants.InvalidFailureMode, "failureMode conflicts with staleValueBehavior", nil)
+		}
+		mode = legacy
+	}
+	return mode, nil
+}
+
+// Clone returns an independent snapshot, including nested optional values.
+func (c *IDaaSClientConfig) Clone() *IDaaSClientConfig {
+	if c == nil {
+		return nil
+	}
+	result := *c
+	if c.AuthnConfiguration != nil {
+		a := *c.AuthnConfiguration
+		result.AuthnConfiguration = &a
+	}
+	if c.HttpConfiguration != nil {
+		h := *c.HttpConfiguration
+		result.HttpConfiguration = &h
+		if h.UserAgentHostnameEnabled != nil {
+			enabled := *h.UserAgentHostnameEnabled
+			h.UserAgentHostnameEnabled = &enabled
+		}
+	}
+	return &result
 }

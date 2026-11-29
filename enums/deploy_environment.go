@@ -1,10 +1,8 @@
 package enums
 
 // ClientDeployEnvironmentEnum 部署环境枚举，对应 authnConfiguration.clientDeployEnvironment。
-// 与阿里云 Java SDK 对齐（共 11 值）；AWS_EKS 已修正 Java/Python 的 "AWS_ESK" 字母错排，
-// 上游待同步。枚举齐全是为对齐 Java SDK + 预留扩展；实际支持的运行时分支：
-// PKCS7+ALIBABA_CLOUD_ECS / PKCS7+AWS_EC2 / OIDC+KUBERNETES / OIDC+GOOGLE_VM / OIDC+AZURE_VM，
-// 其余取值配置时报 UnsupportedClientDeployEnvironment。
+// 各认证方式仅支持适用的环境；枚举值不代表该组合已实现。
+// 不支持的组合在配置校验时返回 UnsupportedClientDeployEnvironment。
 type ClientDeployEnvironmentEnum string
 
 const (

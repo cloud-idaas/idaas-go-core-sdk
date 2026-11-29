@@ -6,6 +6,7 @@
 package integration
 
 import (
+	"os"
 	"testing"
 
 	"github.com/cloud-idaas/idaas-go-core-sdk/factory"
@@ -38,38 +39,53 @@ func TestFactoryOtherApis(t *testing.T) {
 	}
 	t.Log("✅ InitWithConfig 成功")
 
-	// 2. GetIDaaSCredentialProviderByScope：不同 scope 返回不同 provider
-	p1, err := factory.GetIDaaSCredentialProviderByScope("scope1")
+	// 2. 使用真实授权 scope；首次创建现已同步取票，不能使用占位权限。
+	p1, err := factory.GetIDaaSCredentialProviderByScope(cfg.Scope)
 	if err != nil {
 		t.Fatalf("GetIDaaSCredentialProviderByScope(scope1) 失败: %v", err)
 	}
-	p2, err := factory.GetIDaaSCredentialProviderByScope("scope2")
+	// 重复项和分隔空白不应创建额外的 Provider。
+	p1Again, err := factory.GetIDaaSCredentialProviderByScope(" " + cfg.Scope + " " + cfg.Scope + " ")
 	if err != nil {
-		t.Fatalf("GetIDaaSCredentialProviderByScope(scope2) 失败: %v", err)
+		t.Fatal(err)
 	}
-	if p1 == p2 {
-		t.Error("不同 scope 应返回不同 provider 实例")
-	}
-	// 同一 scope 应返回同一实例
-	p1Again, _ := factory.GetIDaaSCredentialProviderByScope("scope1")
 	if p1 != p1Again {
 		t.Error("同一 scope 应返回同一 provider 实例（缓存）")
 	}
-	t.Log("✅ GetIDaaSCredentialProviderByScope 正确区分不同 scope")
+	t.Log("✅ GetIDaaSCredentialProviderByScope 复用等价 scope")
 
 	// 3. GetIDaaSTokenExchangeCredentialProviderByScope：同上
-	te1, err := factory.GetIDaaSTokenExchangeCredentialProviderByScope("scope1")
+	te1, err := factory.GetIDaaSTokenExchangeCredentialProviderByScope(cfg.Scope)
 	if err != nil {
 		t.Fatalf("GetIDaaSTokenExchangeCredentialProviderByScope(scope1) 失败: %v", err)
 	}
-	te2, err := factory.GetIDaaSTokenExchangeCredentialProviderByScope("scope2")
+	te2, err := factory.GetIDaaSTokenExchangeCredentialProviderByScope(cfg.Scope)
 	if err != nil {
 		t.Fatalf("GetIDaaSTokenExchangeCredentialProviderByScope(scope2) 失败: %v", err)
 	}
-	if te1 == te2 {
-		t.Error("不同 scope 应返回不同 token exchange provider 实例")
+	if te1 != te2 {
+		t.Error("相同 scope 应返回同一 token exchange provider 实例")
 	}
-	t.Log("✅ GetIDaaSTokenExchangeCredentialProviderByScope 正确区分不同 scope")
+	t.Run("different_authorized_scope", func(t *testing.T) {
+		secondScope := os.Getenv("IDAAS_SECOND_SCOPE")
+		if secondScope == "" {
+			t.Skip("需要 IDAAS_SECOND_SCOPE：同一应用可用的第二组不同权限")
+		}
+		p2, err := factory.GetIDaaSCredentialProviderByScope(secondScope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p1 == p2 {
+			t.Fatal("第二组 scope 必须与默认 scope 不同且缓存隔离")
+		}
+		teOther, err := factory.GetIDaaSTokenExchangeCredentialProviderByScope(secondScope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if te1 == teOther {
+			t.Fatal("不同 scope 应返回不同 token exchange provider 实例")
+		}
+	})
 
 	// 4. GetDeveloperApiEndpoint（SDK 会规范化 endpoint，加 https:// 前缀）
 	devEndpoint := factory.GetDeveloperApiEndpoint()

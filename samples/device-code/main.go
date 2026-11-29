@@ -25,7 +25,8 @@
 //
 // 用法：
 //
-//	go run ./samples/device-code -config /path/to/human-config.json
+//	cd samples
+//	go run ./device-code -config /path/to/human-config.json
 package main
 
 import (

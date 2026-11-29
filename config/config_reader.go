@@ -186,6 +186,7 @@ var knownAuthnConfigKeys = map[string]struct{}{
 
 // knownHttpConfigKeys HttpConfiguration 的已知 JSON 字段名集合（含旧 tag 兼容）。
 var knownHttpConfigKeys = map[string]struct{}{
+	"userAgentHostnameEnabled": {}, "userAgentHostname": {}, "userAgentApplicationName": {}, "userAgentApplicationVersion": {}, "userAgentDeploymentEnvironment": {},
 	"connectTimeout":      {},
 	"readTimeout":         {},
 	"unsafeIgnoreSslCert": {},

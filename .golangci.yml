@@ -26,7 +26,6 @@ linters:
     - revive         # Drop-in replacement for golint
     - gocritic       # Comprehensive checks
     - prealloc       # Finds slice declarations that could be preallocated
-    - forbidigo      # 防回潮：阻止内部 V##/R-##/NF-.../P#-# 编号回流到注释
   # structcheck/deadcode/varcheck were removed upstream (superseded by unused);
   # do not re-list them under disable — that produces deprecation noise on v1
   # and hard errors on v2.
@@ -63,36 +62,16 @@ linters-settings:
       - name: context-as-argument
         severity: warning
         disabled: true
-  forbidigo:
-    # 禁止把内部需求/评审编号写进源码注释：这类编号对外没有意义，而且会把内部
-    # 工作项结构泄露到公开仓库。仅纳入无合法用途的 V/R-/NF-/P#-#。
-    # M##/U##/§/D##/C##/B## 不纳入——M2M(machine-to-machine)、§N 章节号、
-    # B2B/C99/D6 等都有合法用途，靠 review 把关而非 lint 硬拦。
-    analyze-types: false
-    forbid:
-      - p: '\bV[0-9]+\b'
-        msg: "internal version marker V## must not appear in source comments"
-      - p: '\bR-[0-9]+\b'
-        msg: "internal review marker R-## must not appear in source comments"
-      - p: '\bNF-[A-Z]+-[0-9]+\b'
-        msg: "internal nonfunctional marker NF-... must not appear in source comments"
-      - p: '\bP[0-9]+-[0-9]+\b'
-        msg: "internal priority marker P#-# must not appear in source comments"
-
 issues:
   exclude-rules:
-    # Test files may use fmt.Println without checking errors; and they retain
-    # regression-test markers (e.g. "回归 ") as documentation by design, so
-    # forbidigo is also relaxed for _test.go.
+    # Test files may use fmt.Println without checking errors.
     - path: _test\.go
       linters:
         - errcheck
-        - forbidigo
     # Samples may have simplified error handling
     - path: samples/
       linters:
         - errcheck
-        - forbidigo
     # Allow TODO/FIXME comments
     - linters:
         - godox

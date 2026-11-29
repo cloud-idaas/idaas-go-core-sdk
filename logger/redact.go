@@ -1,50 +1,21 @@
 package logger
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
 )
 
-// redactPrefixLen 脱敏后保留的明文前缀长度（按 rune 计，避免截断多字节字符）。
-const redactPrefixLen = 6
-
 // Redact 返回敏感字符串的脱敏形式，用于日志输出。
 //
-// 形如：eyJhbG***(len=842,sha256=1a2b3c4d)
-//
-// 之所以保留前缀与摘要而非整体替换为 "***"：
-// - 前缀让人能区分"token 格式不对"与"token 是对的但过期了"；
-// - 长度 + SHA256 前 8 位让同一条凭证在多行日志中可关联比对，
-// 同时不足以反推原文（SHA256 无前像攻击可行性，且只暴露 32 bit）。
-//
-// 短串（rune 长度 <= redactPrefixLen）不保留任何明文前缀，避免泄露
-// 密码等短敏感值（如 "abc123" 或 2 字符 token）。长度仍输出用于日志关联。
-// 短串也不暴露 sha256 摘要——32 bit 对短 keyspace (如 6 位 user_code
-// 仅 10^6 种) 可在秒级暴力枚举还原原文，摘要反而成为泄露通道。
+// 仅保留字节长度，不输出明文前缀或可供离线枚举验证的摘要。
 func Redact(s string) string {
 	if s == "" {
 		return ""
 	}
 
-	runes := []rune(s)
-	// 仅当值足够长时保留前缀与摘要；短值（len <= redactPrefixLen）暴露全部
-	// 字符等价于不脱敏，因此 prefix 置空。短值也不暴露 sha256。
-	prefix := ""
-	digest := ""
-	if len(runes) > redactPrefixLen {
-		prefix = string(runes[:redactPrefixLen])
-		sum := sha256.Sum256([]byte(s))
-		digest = hex.EncodeToString(sum[:])[:8]
-	}
-	out := prefix + "***(len=" + strconv.Itoa(len(s))
-	if digest != "" {
-		out += ",sha256=" + digest
-	}
-	return out + ")"
+	return "***(len=" + strconv.Itoa(len(s)) + ")"
 }
 
 // sensitiveKeys 需要强制脱敏的日志 key（小写、去分隔符后比较）。

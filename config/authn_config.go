@@ -50,21 +50,15 @@ func (c *IdentityAuthenticationConfiguration) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	// AuthnMethod 的枚举常量定义为小写（如 "client_secret_basic"），归一化为小写
-	if raw.AuthnMethod != "" {
-		raw.AuthnMethod = enums.TokenAuthnMethod(strings.ToLower(strings.TrimSpace(string(raw.AuthnMethod))))
-	}
-
-	// IdentityType 的枚举常量定义为大写（如 "CLIENT"、"HUMAN"），归一化为大写
-	if raw.IdentityType != "" {
-		raw.IdentityType = enums.AuthenticationIdentityEnum(strings.ToUpper(strings.TrimSpace(string(raw.IdentityType))))
-	}
-
-	// ClientDeployEnvironment 的枚举常量定义为大写（如 "ALIBABA_CLOUD_ECS"、"KUBERNETES"），归一化为大写
-	if raw.ClientDeployEnvironment != "" {
-		raw.ClientDeployEnvironment = enums.ClientDeployEnvironmentEnum(strings.ToUpper(strings.TrimSpace(string(raw.ClientDeployEnvironment))))
-	}
-
 	*c = IdentityAuthenticationConfiguration(raw)
+	c.normalizeEnums()
 	return nil
+}
+
+// normalizeEnums is shared by JSON decoding and programmatic validation. Unknown
+// values remain unknown so the validator can reject them after normalization.
+func (c *IdentityAuthenticationConfiguration) normalizeEnums() {
+	c.AuthnMethod = enums.TokenAuthnMethod(strings.ToLower(strings.TrimSpace(string(c.AuthnMethod))))
+	c.IdentityType = enums.AuthenticationIdentityEnum(strings.ToUpper(strings.TrimSpace(string(c.IdentityType))))
+	c.ClientDeployEnvironment = enums.ClientDeployEnvironmentEnum(strings.ToUpper(strings.TrimSpace(string(c.ClientDeployEnvironment))))
 }

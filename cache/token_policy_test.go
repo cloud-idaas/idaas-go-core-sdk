@@ -1,0 +1,183 @@
+package cache
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
+)
+
+type parityClock struct{ nanos int64 }
+
+func (c *parityClock) Now() time.Time  { return time.Unix(0, atomic.LoadInt64(&c.nanos)) }
+func (c *parityClock) set(v time.Time) { atomic.StoreInt64(&c.nanos, v.UnixNano()) }
+func TestTokenPolicyWindowsAndFailureModes(t *testing.T) {
+	start := time.Unix(1700000000, 0)
+	failure := errors.New("IdP unavailable")
+	for _, mode := range []enums.FailureMode{enums.FailureModeStrict, enums.FailureModeLenient} {
+		for _, stage := range []string{"fresh", "prefetch", "waiting", "equal-expiry", "expired"} {
+			for _, fail := range []bool{false, true} {
+				t.Run(string(mode)+stage+map[bool]string{true: "fail", false: "success"}[fail], func(t *testing.T) {
+					clock := &parityClock{}
+					clock.set(start)
+					done := make(chan struct{}, 1)
+					var calls int32
+					s := NewCachedResultSupplier(func(context.Context) (*RefreshResult[string], error) {
+						atomic.AddInt32(&calls, 1)
+						defer func() { done <- struct{}{} }()
+						if fail {
+							return nil, failure
+						}
+						return &RefreshResult[string]{Value: "new", PrefetchTime: start.Add(50 * time.Second), StaleTime: start.Add(80 * time.Second), ExpiresAt: start.Add(100 * time.Second)}, nil
+					}, enums.StaleValueBehaviorAllow).WithClock(clock).WithTokenPolicy(mode)
+					old := &RefreshResult[string]{Value: "old", PrefetchTime: start.Add(2 * time.Second), StaleTime: start.Add(4 * time.Second), ExpiresAt: start.Add(6 * time.Second)}
+					s.cachedResult = old
+					offset := map[string]time.Duration{"fresh": time.Second, "prefetch": 2 * time.Second, "waiting": 4 * time.Second, "equal-expiry": 6 * time.Second, "expired": 7 * time.Second}[stage]
+					clock.set(start.Add(offset))
+					got, err := s.Get()
+					wantErr := fail && stage != "fresh" && stage != "prefetch" && (mode == enums.FailureModeStrict || stage == "equal-expiry" || stage == "expired")
+					if (err != nil) != wantErr {
+						t.Fatalf("result=%v error=%v wantErr=%v", got, err, wantErr)
+					}
+					if wantErr && got != nil {
+						t.Fatal("error exposed credential")
+					}
+					if !wantErr {
+						want := "new"
+						if stage == "fresh" || stage == "prefetch" || fail {
+							want = "old"
+						}
+						if got == nil || got.Value != want {
+							t.Fatalf("got %v want %s", got, want)
+						}
+					}
+					if stage == "prefetch" {
+						select {
+						case <-done:
+						case <-time.After(time.Second):
+							t.Fatal("prefetch not started")
+						}
+					}
+					if fail && stage == "waiting" {
+						again, e := s.Get()
+						if mode == enums.FailureModeStrict && (again != nil || e != ErrRefreshInBackoff) {
+							t.Fatal("strict backoff", again, e)
+						}
+						if mode == enums.FailureModeLenient && (e != nil || again.Value != "old") {
+							t.Fatal("lenient backoff", again, e)
+						}
+						if atomic.LoadInt32(&calls) != 1 {
+							t.Fatal("backoff called IdP")
+						}
+					}
+				})
+			}
+		}
+	}
+}
+func TestTokenPolicySingleflightAndWaitTimeout(t *testing.T) {
+	for _, mode := range []enums.FailureMode{enums.FailureModeStrict, enums.FailureModeLenient} {
+		for _, valid := range []bool{false, true} {
+			t.Run(string(mode)+map[bool]string{true: "valid", false: "expired"}[valid], func(t *testing.T) {
+				now := time.Now()
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				var calls int32
+				s := NewCachedResultSupplier(func(context.Context) (*RefreshResult[string], error) {
+					if atomic.AddInt32(&calls, 1) == 1 {
+						close(entered)
+					}
+					<-release
+					return &RefreshResult[string]{Value: "new", ExpiresAt: now.Add(time.Hour)}, nil
+				}, enums.StaleValueBehaviorRefresh).WithTokenPolicy(mode)
+				s.refreshLockWait = 5 * time.Millisecond
+				expiry := now.Add(-time.Second)
+				if valid {
+					expiry = now.Add(time.Minute)
+				}
+				s.cachedResult = &RefreshResult[string]{Value: "old", StaleTime: now.Add(-time.Second), ExpiresAt: expiry}
+				leader := make(chan error, 1)
+				go func() { _, err := s.Get(); leader <- err }()
+				<-entered
+				got, err := s.Get()
+				if valid && mode == enums.FailureModeLenient {
+					if err != nil || got.Value != "old" {
+						t.Fatal(got, err)
+					}
+				} else if err != ErrRefreshWaitTimeout || got != nil {
+					t.Fatal(got, err)
+				}
+				if atomic.LoadInt32(&calls) != 1 {
+					t.Fatal("refresh not merged")
+				}
+				close(release)
+				if err := <-leader; err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
+	// Cold callers all receive one shared result, cancellation affects only waiter.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var calls int32
+	s := NewCachedResultSupplier(func(context.Context) (*RefreshResult[int], error) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			close(entered)
+		}
+		<-release
+		return &RefreshResult[int]{Value: 42, PrefetchTime: time.Now().Add(30 * time.Minute), StaleTime: time.Now().Add(40 * time.Minute), ExpiresAt: time.Now().Add(time.Hour)}, nil
+	}, enums.StaleValueBehaviorBlock).WithTokenPolicy(enums.FailureModeStrict)
+	var wg sync.WaitGroup
+	wg.Add(20)
+	for i := 0; i < 20; i++ {
+		go func() {
+			defer wg.Done()
+			r, e := s.Get()
+			if e != nil || r.Value != 42 {
+				t.Errorf("%v %v", r, e)
+			}
+		}()
+	}
+	<-entered
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if r, e := s.GetWithContext(ctx); e == nil || r != nil {
+		t.Fatal("canceled accepted")
+	}
+	close(release)
+	wg.Wait()
+	if calls != 1 {
+		t.Fatal(calls)
+	}
+}
+func TestTokenPolicyDeliveryRecheck(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	clock := &parityClock{}
+	clock.set(now)
+	s := NewCachedResultSupplier(func(context.Context) (*RefreshResult[string], error) {
+		clock.set(now.Add(time.Second))
+		return &RefreshResult[string]{Value: "expired", ExpiresAt: now.Add(time.Second)}, nil
+	}, enums.StaleValueBehaviorAllow).WithClock(clock).WithTokenPolicy(enums.FailureModeLenient)
+	if r, e := s.Get(); e == nil || r != nil {
+		t.Fatal("deadline equality at delivery accepted")
+	}
+	if r, e := s.tokenDelivery(nil, nil, false); r != nil || e != ErrNilRefreshResult {
+		t.Fatal(r, e)
+	}
+}
+func TestTokenRefreshWindowOrdering(t *testing.T) {
+	now := time.Now()
+	for _, ttl := range []int64{1, 2, 10, 30, 60, 300, 900, 3600, 86400} {
+		for i := 0; i < 100; i++ {
+			r, e := NewRefreshResult("token", now, ttl)
+			if e != nil || !r.PrefetchTime.Before(r.StaleTime) || !r.StaleTime.Before(r.ExpiresAt) {
+				t.Fatalf("ttl=%d result=%v err=%v", ttl, r, e)
+			}
+		}
+	}
+}

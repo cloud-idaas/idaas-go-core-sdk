@@ -42,8 +42,8 @@ const (
 	// Ec2MetadataServiceUrl AWS EC2 元数据服务（IMDSv2）token 接口
 	Ec2MetadataServiceUrl = "http://169.254.169.254/latest/api/token"
 
-	// Ec2Pkcs7Url AWS EC2 PKCS7 签名接口（IMDSv2）
-	Ec2Pkcs7Url = "http://169.254.169.254/latest/dynamic/instance-identity/pkcs7"
+	// Ec2Pkcs7Url returns the SHA256/RSA-2048 identity signature in a PKCS7 envelope via IMDSv2.
+	Ec2Pkcs7Url = "http://169.254.169.254/latest/dynamic/instance-identity/rsa2048"
 
 	// DefaultEc2MetadataTokenTtlSeconds AWS EC2 IMDSv2 metadata token 默认有效期（秒）
 	DefaultEc2MetadataTokenTtlSeconds = 21600

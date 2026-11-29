@@ -16,7 +16,6 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
 	"github.com/cloud-idaas/idaas-go-core-sdk/http"
 	"github.com/cloud-idaas/idaas-go-core-sdk/logger"
-	"github.com/cloud-idaas/idaas-go-core-sdk/util"
 )
 
 // AzureVmOidcTokenProvider Azure VM Managed Identity OIDC Token 提供者。
@@ -194,7 +193,7 @@ func (p *AzureVmOidcTokenProvider) runAzureFetch(
 			if r := recover(); r != nil {
 				inf.err = errors.NewCredentialError(
 					constants.AzureVmIdentityTokenFetchFailed,
-					fmt.Sprintf("azure IMDS fetch panicked; recovered: %v", r),
+					"azure IMDS fetch panicked",
 					nil,
 				)
 				inf.token = ""
@@ -203,7 +202,7 @@ func (p *AzureVmOidcTokenProvider) runAzureFetch(
 				logCtx := logger.WithoutCancel(p.effectiveBaseContext(baseCtx))
 				logger.Default().Error(logCtx,
 					"azure IMDS fetch panic recovered",
-					"event", "azure.imds", "status", "panic", "error", fmt.Sprint(r))
+					"event", "azure.imds", "status", "panic", "error_code", constants.AzureVmIdentityTokenFetchFailed)
 			}
 			// scoped lock:写缓存 + 清在飞槽。临界区 panic 也释放 mu(scoped defer Unlock)。
 			// singleflight 严格语义下同一时刻仅 1 inflight,worker 完成时不会被 supersede,
@@ -256,11 +255,10 @@ func (p *AzureVmOidcTokenProvider) fetchImds(ctx context.Context) (tok string, e
 		)
 	}
 	if !resp.IsSuccess() {
-		return "", 0, errors.NewHttpError(
+		return "", 0, metadataResponseError(
 			constants.ClientError,
-			fmt.Sprintf("Failed to fetch Azure VM identity token (HTTP %d): %s", resp.StatusCode, util.TruncateForError(resp.Body, 512)),
-			resp.StatusCode,
-			nil,
+			"Failed to fetch Azure VM identity token",
+			resp,
 		)
 	}
 

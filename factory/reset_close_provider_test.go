@@ -50,6 +50,7 @@ var (
 // 把"是否调用 Close"从 factory 自身行为中隔离出来,排除 HTTP/网络依赖。
 func TestFactory_Reset_ClosesCloserProviders(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	f := GetInstance()
@@ -76,9 +77,10 @@ func TestFactory_Reset_ClosesCloserProviders(t *testing.T) {
 }
 
 // TestFactory_Reset_NilWhenNoProviders 验证 Reset 在无 provider / 无预热 goroutine 时
-// 不会 panic(nil-safe:warmupCancel/warmupDone 为 nil 时跳过 select)。
+// 不会 panic，空 provider 集合也可安全重置。
 func TestFactory_Reset_NilWhenNoProviders(t *testing.T) {
 	Reset()
+	prepareFactoryTest(t)
 	defer Reset()
 
 	f := GetInstance()
@@ -86,8 +88,6 @@ func TestFactory_Reset_NilWhenNoProviders(t *testing.T) {
 	f.initialized = true
 	f.providers = nil
 	f.exchangeProviders = nil
-	f.warmupCancel = nil
-	f.warmupDone = nil
 	f.mu.Unlock()
 
 	// 不应 panic。

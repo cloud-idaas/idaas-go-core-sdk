@@ -19,8 +19,8 @@ import (
 // 元数据服务地址硬编码 169.254.169.254，只有真实 EC2 实例可达；探活失败自动 skip。
 // 前置：实例启用 IMDSv2、IDaaS 侧联邦凭证登记了对应 AWS 账号（aws_account_id 校验）。
 func TestPkcs7AwsEc2(t *testing.T) {
-	cred, _ := obtainToken(t, "pkcs7_aws_ec2")
-	assertCredential(t, cred, "cloud_account_resource:manage_all")
+	cred, cfg := obtainToken(t, "pkcs7_aws_ec2")
+	assertCredential(t, cred, cfg.Scope)
 }
 
 // TestOidcKubernetes 走 K8s Service Account JWT 的 OIDC 联邦换票。
@@ -29,16 +29,16 @@ func TestPkcs7AwsEc2(t *testing.T) {
 // 前置：在集群内 Pod 中运行（或 kubectl exec 进带 SA 的 Pod），且 IDaaS 联邦凭证
 // 信任该集群 API Server 的 OIDC issuer（audience 需与 SA token 的 aud 匹配）。
 func TestOidcKubernetes(t *testing.T) {
-	cred, _ := obtainToken(t, "oidc_kubernetes")
-	assertCredential(t, cred, "cloud_account_role:obtain_access_credential")
+	cred, cfg := obtainToken(t, "oidc_kubernetes")
+	assertCredential(t, cred, cfg.Scope)
 }
 
 // TestOidcAzureVm 走 Azure VM Managed Identity（IMDS 取 ARM resource token）的 OIDC 联邦换票。
 // 环境探活即真实取一次 MI token（非 200 一律 skip），因此"能跑"就意味着 MI 绑定正确。
 // 前置：Azure VM 已分配系统/用户指派 MI，IDaaS 联邦凭证登记该 MI 的 issuer/subject 规则。
 func TestOidcAzureVm(t *testing.T) {
-	cred, _ := obtainToken(t, "oidc_azure_vm")
-	assertCredential(t, cred, "cloud_account_resource:manage_all")
+	cred, cfg := obtainToken(t, "oidc_azure_vm")
+	assertCredential(t, cred, cfg.Scope)
 }
 
 // TestOidcGoogleVm 走 GCE VM 元数据服务签发 ID Token 的 OIDC 联邦换票。
@@ -46,6 +46,6 @@ func TestOidcAzureVm(t *testing.T) {
 // 前置：GCE VM 挂载的 service account 与 IDaaS 联邦凭证登记一致；
 // metadata.google.internal 仅 GCP 内可解析，开发机上探活失败自动 skip。
 func TestOidcGoogleVm(t *testing.T) {
-	cred, _ := obtainToken(t, "oidc_google_vm")
-	assertCredential(t, cred, "cloud_account_resource:manage_all")
+	cred, cfg := obtainToken(t, "oidc_google_vm")
+	assertCredential(t, cred, cfg.Scope)
 }

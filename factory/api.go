@@ -20,8 +20,8 @@ import (
 // - 传多个:按顺序尝试 LoadFromFile,第一个成功加载的生效;
 // 全部失败则走 LoadWithPriority("") 兜底
 //
-// 幂等:已初始化时记录 INFO 并直接返回 nil。
-// 预热:初始化末尾为默认 scope 建 provider 并触发一次 GetCredential。
+// 幂等:已初始化时直接返回 nil。
+// 初始化为默认 scope 同步获取机器凭证；失败返回错误，可重试。
 func Init(configPaths ...string) error {
 	// 先检查已初始化状态,再读取配置文件:若工厂已初始化且配置文件随后被删除,
 	// 重复 Init(samePath) 必须幂等返回 nil 而非加载错误。并发首次初始化路径仍走
@@ -74,8 +74,7 @@ func InitWithConfig(cfg *config.IDaaSClientConfig) error {
 
 // GetIDaaSCredentialProvider 获取默认 scope 的凭证提供者。
 //
-// 使用配置中的 Scope 字段作为 scope。如果 Scope 为空,使用空字符串
-// (machine provider 会用默认 scope 处理)。
+// 使用配置中的必填 Scope。Initialize 已同步获取首枚有效机器 Token。
 func GetIDaaSCredentialProvider() (provider.IDaaSCredentialProvider, error) {
 	f := GetInstance()
 	if !f.IsInitialized() {

@@ -15,6 +15,7 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/oauth2"
 	"github.com/cloud-idaas/idaas-go-core-sdk/plugin"
 	"github.com/cloud-idaas/idaas-go-core-sdk/provider"
+	"github.com/cloud-idaas/idaas-go-core-sdk/util"
 )
 
 // IDaaSMachineCredentialProvider 机器凭证提供者 ( Layer3)
@@ -25,7 +26,11 @@ type IDaaSMachineCredentialProvider struct {
 	httpClient http.HttpClient
 	// scope 构造时绑定、之后不变，所有 grant 都发送它。
 	// 不读 config.Scope：factory 按 scope 为每个 scope 各建一个 provider，共享同一份 config。
-	scope string
+	scope         string
+	oidcSource    provider.OidcTokenProvider
+	pkcs7Source   provider.Pkcs7AttestedDocumentProvider
+	sourceTimeout time.Duration
+	cancel        context.CancelFunc
 }
 
 // NewIDaaSMachineCredentialProvider 创建使用 cfg.Scope 的 IDaaSMachineCredentialProvider。
@@ -51,33 +56,26 @@ func NewIDaaSMachineCredentialProviderForScope(
 		scope:      scope,
 	}
 
-	// 创建刷新函数 (使用 NewRefreshResult 自动计算 StaleTime/PrefetchTime)
-	// refreshFunc 带 ctx:ctx 透传到刷新链路,支持请求级取消。
+	// Refresh windows use the token's effective lifetime; ctx propagates cancellation.
 	refreshFunc := func(ctx context.Context) (*cache.RefreshResult[credential.IDaaSCredential], error) {
+		startedAt := time.Now()
 		cred, err := mcp.refreshCredential(ctx)
 		if err != nil {
 			return nil, err
 		}
-		// 计算缓存过期时间时使用凭证的真实接收时间(ReceivedAt)而非零值:
-		// 零值会使 NewRefreshResult 回退到 GetClock().Now(),对于 PLUGIN 等可能返回
-		// 内部已缓存凭证的 authn 方式,会将 full TTL from now 作为有效期,导致
-		// 过期 token 被缓存最长达整个 token 生命周期。
-		receivedAt := time.Time{}
-		if tr, ok := cred.(*credential.IDaaSTokenResponse); ok && !tr.ReceivedAt.IsZero() {
-			receivedAt = tr.ReceivedAt
+		// HTTP responses already use the token request's start time. Only plugin
+		// results need the entire invocation bounded by its start time.
+		pluginStartedAt := time.Time{}
+		if mcp.config.AuthnConfiguration.AuthnMethod == enums.TokenAuthnMethodPlugin {
+			pluginStartedAt = startedAt
 		}
-		expiresIn := cred.GetExpiresIn()
-		// 对于不暴露 ReceivedAt 的 PLUGIN 凭证(插件返回的自定义凭证类型,
-		// remaining lifetime 未知),不应用完整 TTL 缓存。使用保守短 TTL(上限 60s),
-		// 近乎 pass-through,避免缓存过期 token 最长达整个 token 生命周期。
-		// 取 min(expiresIn, 60):expiresIn 为 0 时取 60(保守默认),否则取较小值。
-		// 无条件覆盖为 60 会让仅剩 20s 的插件令牌被缓存 60s → 过期 40s。
-		if receivedAt.IsZero() && cfg.AuthnConfiguration.AuthnMethod == enums.TokenAuthnMethodPlugin {
-			if expiresIn == 0 || expiresIn > 60 {
-				expiresIn = 60
-			}
+		response, err := normalizeCredential(cred, pluginStartedAt)
+		if err != nil {
+			return nil, err
 		}
-		result, err := cache.NewRefreshResult[credential.IDaaSCredential](cred, receivedAt, expiresIn)
+		result, err := cache.NewRefreshResultWithExpiration[credential.IDaaSCredential](
+			response, response.ReceivedAt, response.ExpirationTime(),
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -90,8 +88,37 @@ func NewIDaaSMachineCredentialProviderForScope(
 	)
 	// 设置 scope 使 RefreshEvent 能携带 scope 信息。
 	mcp.SetScope(scope)
+	mode, err := cfg.EffectiveFailureMode()
+	if err != nil {
+		mode = enums.FailureModeStrict
+	}
+	mcp.supplier.WithTokenPolicy(mode).WithAsyncRefreshTimeout(CredentialTimeout(cfg, false, 0))
 
 	return mcp
+}
+
+func normalizeCredential(value credential.IDaaSCredential, startedAt time.Time) (*credential.IDaaSTokenResponse, error) {
+	original, ok := value.(*credential.IDaaSTokenResponse)
+	if !ok || original == nil {
+		return nil, errors.NewCredentialError(constants.InvalidTokenResponse, "credential source must return a non-nil *credential.IDaaSTokenResponse", nil)
+	}
+	response := original.Clone()
+	if !original.ReceivedAt.IsZero() && (startedAt.IsZero() || original.ReceivedAt.Before(startedAt)) {
+		// Preserve an earlier legacy base without postponing invocation expiry.
+		startedAt = original.ReceivedAt
+	}
+	// Also bound already-normalized responses, whose Normalize call preserves
+	// their existing deadline. Work on the clone so the plugin retains ownership.
+	if !startedAt.IsZero() && response.ExpiresIn > 0 {
+		deadline := startedAt.Add(util.DurationFromSeconds(response.ExpiresIn)).Truncate(time.Second).Unix()
+		if response.ExpiresAt == nil || deadline < *response.ExpiresAt {
+			response.ExpiresAt = &deadline
+		}
+	}
+	if err := response.Normalize(startedAt, time.Now()); err != nil {
+		return nil, err
+	}
+	return response, nil
 }
 
 // refreshCredential 根据 authn_method 刷新凭证 (ctx 透传到刷新链路)
@@ -202,7 +229,13 @@ func (p *IDaaSMachineCredentialProvider) getPkcs7Credential(ctx context.Context)
 
 // getPkcs7CredentialForDeployEnv 根据 deployEnv 路由到具体的 PKCS7 attestation provider (ctx 透传)
 func (p *IDaaSMachineCredentialProvider) getPkcs7CredentialForDeployEnv(ctx context.Context, deployEnv enums.ClientDeployEnvironmentEnum) (credential.IDaaSCredential, error) {
-	attestedDoc, err := fetchPkcs7AttestedDocument(ctx, p.config, p.httpClient, deployEnv)
+	var attestedDoc string
+	var err error
+	if p.pkcs7Source != nil {
+		attestedDoc, err = fetchCustomAssertion(ctx, p.config, p.oidcSource, p.pkcs7Source, p.sourceTimeout)
+	} else {
+		attestedDoc, err = fetchPkcs7AttestedDocument(ctx, p.config, p.httpClient, deployEnv)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -225,7 +258,13 @@ func (p *IDaaSMachineCredentialProvider) getOidcCredential(ctx context.Context) 
 
 // getOidcCredentialForDeployEnv 根据 deployEnv 路由到具体的 OIDC token provider (ctx 透传)
 func (p *IDaaSMachineCredentialProvider) getOidcCredentialForDeployEnv(ctx context.Context, deployEnv enums.ClientDeployEnvironmentEnum) (credential.IDaaSCredential, error) {
-	oidcToken, err := fetchOidcToken(ctx, p.config, p.httpClient, deployEnv)
+	var oidcToken string
+	var err error
+	if p.oidcSource != nil {
+		oidcToken, err = fetchCustomAssertion(ctx, p.config, p.oidcSource, p.pkcs7Source, p.sourceTimeout)
+	} else {
+		oidcToken, err = fetchOidcToken(ctx, p.config, p.httpClient, deployEnv)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +285,7 @@ func (p *IDaaSMachineCredentialProvider) getOidcCredentialForDeployEnv(ctx conte
 // getPluginCredential 通过插件获取凭证 (ctx 透传到插件,支持取消/超时)
 // 与 Java SDK OAuth2TokenUtil.getTokenWithPlugin() 对齐：
 // 直接委托给插件实现，SDK 不发起 HTTP 请求
-func (p *IDaaSMachineCredentialProvider) getPluginCredential(ctx context.Context) (credential.IDaaSCredential, error) {
+func (p *IDaaSMachineCredentialProvider) getPluginCredential(ctx context.Context) (*credential.IDaaSTokenResponse, error) {
 	pluginName := p.config.AuthnConfiguration.PluginName
 	// 查注册表前先校验 pluginName 非空（防御性：即使调用方绕过了 validator 也不会用空名查注册表）
 	if pluginName == "" {
@@ -259,8 +298,20 @@ func (p *IDaaSMachineCredentialProvider) getPluginCredential(ctx context.Context
 		return nil, err
 	}
 
+	if p.sourceTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, p.sourceTimeout)
+		defer cancel()
+	}
+	if snapshot, ok := pluginProvider.(provider.PluginCredentialProviderWithConfig); ok {
+		return snapshot.GetIDaaSCredentialWithConfig(ctx, p.scope, p.config.Clone())
+	}
+	if err := acquirePluginInvocation(ctx); err != nil {
+		return nil, err
+	}
+	defer releasePluginInvocation()
 	// 优先使用 context 版本,使插件能响应调用方取消/超时;
-	// 未实现 PluginCredentialProviderWithContext 的旧插件回退到无 ctx 版本。
+	// 未实现 PluginCredentialProviderWithContext 的插件回退到无 ctx 版本。
 	if withCtx, ok := pluginProvider.(provider.PluginCredentialProviderWithContext); ok {
 		return withCtx.GetIDaaSCredentialWithContext(ctx, p.scope)
 	}

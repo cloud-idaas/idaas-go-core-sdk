@@ -3,355 +3,257 @@
 [![Go Version](https://img.shields.io/badge/go-1.18%2B-blue)](https://go.dev/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 
-IDaaS (Identity as a Service) M2M products Go SDK, providing convenient machine-to-machine authentication capabilities for developers.
+Go SDK for IDaaS machine authentication, Device Code login and RFC 8693 token exchange.
+It supports Client Secret, private keys, Private CA, OIDC, PKCS7 and credential plugins.
 
 [简体中文](README_zh.md)
 
-## Features
+## Core concepts
 
-- **Multiple Authentication Methods**: Supports various M2M authentication methods including Client Secret, JWT Private Key, Private CA Certificate, OIDC Federation, PKCS7 Attested Document, custom plugins, etc.
-- **Plugin Extension**: Supports custom credential providers to meet special scenario requirements
-- **Intelligent Caching Mechanism**: Built-in credential caching strategy with prefetch and stale value handling to reduce unnecessary network requests
-- **Flexible Configuration**: Supports configuration files, environment variables, and programmatic configuration
-- **Token Exchange (RFC 8693)**: Supports token exchange to obtain access tokens with different scopes or audiences, suitable for token downgrading and service-to-service call scenarios
+| Term | Meaning |
+| --- | --- |
+| Machine identity (M2M) / `CLIENT` | An application or workload authenticates as itself without user interaction; a client secret or cloud instance identity proves that identity |
+| Human identity / `HUMAN` | A user authorizes access in a browser; this SDK uses the Device Code flow |
+| Credential provider / credential | A provider obtains, caches and refreshes credentials; each acquisition returns a credential containing tokens and lifetime information |
+| Access Token / Refresh Token | An Access Token authorizes protected API calls; a Refresh Token obtains new tokens from the authorization service. It is not sent to business APIs and is not issued by every flow |
+| scope, audience, permission | Scope is the requested authorization range; audience identifies the target API/resource and permission identifies an operation on it. See the format below |
+| Federated credential | An external-identity trust rule registered for an IDaaS application; `applicationFederatedCredentialName` refers to its name, not token or key material |
+| OIDC | OpenID Connect; this method authenticates to IDaaS with an identity token issued by an external identity source |
+| PKCS7 / PCA | PKCS7 authentication uses a signed cloud instance identity document; PCA (Private CA) uses a certificate issued by a private CA and its matching private key |
 
 ## Requirements
 
-- Go 1.18 or above (requires generics)
+Go 1.18 or later. Repository samples and the optional slog adapter require Go 1.21.
 
 ## Install Go SDK
 
-Add the dependency via `go get`:
+Run this command from your application's Go module:
 
-```bash
+```sh
 go get github.com/cloud-idaas/idaas-go-core-sdk
 ```
 
-## Quickstart (5 minutes)
+After adding the example to that module, run `go mod tidy` to resolve the imported packages and their checksums before building or running it.
+Pin a published version in production. For Beta API changes, see the [migration guide](docs/core-parity-migration.md).
 
-The fastest path: one config file + three lines of code.
+## Quickstart
 
-1. **Create a config file** `config.json` (machine identity, client-secret auth):
+1. Save `config.json`. These are placeholders: use the actual IDaaS instance endpoints, application ID and resource permissions granted to that application:
 
 ```json
 {
-  "idaasInstanceId": "idaas-cn-xxx",
-  "identityType": "CLIENT",
-  "authnMethod": "CLIENT_SECRET",
-  "clientId": "your-client-id",
-  "clientSecretEnvVarName": "CLOUD_IDAAS_CLIENT_SECRET",
+  "idaasInstanceId": "idaas_example",
+  "clientId": "app_example",
+  "issuer": "https://idaas.example.com/oauth2",
   "tokenEndpoint": "https://idaas.example.com/oauth2/token",
-  "scope": "openid"
+  "scope": "api.example.com|read:file",
+  "authnConfiguration": {
+    "identityType": "CLIENT",
+    "authnMethod": "client_secret_post",
+    "clientSecretEnvVarName": "IDAAS_CLIENT_SECRET"
+  }
 }
 ```
 
-Export the secret as an env var (never hardcode it in the file):
+`clientSecretEnvVarName` is an environment variable name; `IDAAS_CLIENT_SECRET` is not the secret itself.
+`api.example.com|read:file` requests the `read:file` permission on resource `api.example.com`.
 
-```bash
-export CLOUD_IDAAS_CLIENT_SECRET="your-client-secret"
+2. Provide the secret through that variable; deployments should inject it through secret management or the runtime environment:
+
+```sh
+export IDAAS_CLIENT_SECRET='your-client-secret'
 ```
 
-2. **Point the SDK at the config** and initialize:
+3. Initialize the SDK and obtain credentials:
 
 ```go
 package main
 
 import (
     "fmt"
+
     "github.com/cloud-idaas/idaas-go-core-sdk/factory"
 )
 
 func main() {
-    // Load config.json, validate, and prefetch the default-scope token
-    // (fault-tolerant: prefetch failure logs WARN but does not block startup).
     if err := factory.Init("config.json"); err != nil {
-        panic(err)
+        panic("IDaaS initialization failed")
     }
-
-    provider, err := factory.GetIDaaSCredentialProvider()
+    credentialProvider, err := factory.GetIDaaSCredentialProvider()
     if err != nil {
-        panic(err)
+        panic("IDaaS credential provider unavailable")
     }
-    cred, err := provider.GetCredential()
+    credential, err := credentialProvider.GetCredential()
     if err != nil {
-        panic(err)
+        panic("IDaaS credential acquisition failed")
     }
-    fmt.Println("Access Token:", cred.GetAccessToken())
+    fmt.Printf("Credential acquired; expires_in=%d seconds\n", credential.GetExpiresIn())
 }
 ```
 
-That's it — the SDK caches, prefetches, and refreshes the token automatically. See [Configuration File Description](#configuration-file-description) for all fields and [Code Integration](#code-integration) for the full API.
-
-> **Human (device-code) login?** Set `identityType: "HUMAN"` + `authnMethod: "OIDC"` + `deviceAuthorizationEndpoint`. The SDK prints the verification URL and user code to stdout by default; override with `factory.GetInstance().WithUserCodeHandler(...)` for server-side integrations.
+`credentialProvider` is the reusable provider; `credential` is the result of this acquisition.
+Use `credential.GetAccessToken()` as required by the target API; do not print the token.
+The example prints only `expires_in` (the stored lifetime field in seconds, not a live countdown).
+Obtain credentials from the provider for each business request rather than retaining a token string indefinitely.
+Machine initialization fetches the first valid token synchronously. The SDK then caches,
+prefetches and refreshes it. Failed initialization can be retried.
+Initialize once and reuse the provider across requests; call `factory.Reset()` when shutting down or replacing configuration.
 
 ## Specify Configuration File
 
-The default path for the configuration file is: `~/.cloud_idaas/client-config.json`. If not explicitly specified, the configuration file will be loaded from this path by default.
+Configuration is loaded in this order:
 
-Configuration loading priority (from highest to lowest):
-1. Explicit file path (passed as parameter)
-2. Environment variable `CLOUD_IDAAS_CONFIG_PATH`
-3. Default path `~/.cloud_idaas/client-config.json`
+1. Explicit path passed to `factory.Init(path)`.
+2. `CLOUD_IDAAS_CONFIG_PATH`.
+3. `~/.cloud_idaas/client-config.json`.
 
-> **Note:** Individual environment variables (`CLOUD_IDAAS_CLIENT_ID`, `CLOUD_IDAAS_TOKEN_ENDPOINT`, etc.) are not part of the default priority chain. If you need to load config from environment variables, call `config.NewConfigReader().LoadFromEnv()` explicitly.
-
-### Environment Variable Example
-
-```bash
-export CLOUD_IDAAS_CONFIG_PATH=/path/to/your/config.json
-```
+To load individual environment fields, explicitly call `config.NewConfigReader().LoadFromEnv()`.
+For programmatic configuration, use `factory.InitWithConfig(cfg)`.
+Repeated initialization is a no-op; call `factory.Reset()` before changing configuration.
 
 ## Configuration File Description
 
-Configuration file example:
+| Field | Requirement |
+| --- | --- |
+| `idaasInstanceId`, `clientId` | Required instance and application IDs |
+| `issuer`, `tokenEndpoint` | Required instance endpoints; use HTTPS |
+| `scope` | Required space-separated `audience\|permission` items with one audience; `audience\|.all` requests all permissions granted to the client for that audience |
+| `authnConfiguration` | Required; `identityType` defaults to `CLIENT` |
+| `deviceAuthorizationEndpoint` | Required for `HUMAN` |
+| `openApiEndpoint` | Required only by plugins that call EIAM OpenAPI |
+| `developerApiEndpoint` | Optional Developer API endpoint |
+| `httpConfiguration` | Optional; `connectTimeout`/`readTimeout` are milliseconds, default 5000/10000, allowed range 2000–60000; absent or zero uses the default |
+| `failureMode` | In the shared-refresh waiting phase, default `LENIENT` may return a still-valid fallback; `STRICT` reports failure. Neither delivers expired tokens |
+| `allowInsecureEndpoint` | Default `false`; allows explicit HTTP when enabled |
+| `httpConfiguration.unsafeIgnoreSslCert` | Default `false`; disables certificate verification when enabled |
 
-```json
-{
-    "clientId": "app_xxx",
-    "idaasInstanceId": "idaas_xxx",
-    "issuer": "https://xxx/api/v2/iauths_system/oauth2",
-    "tokenEndpoint": "https://xxx/api/v2/iauths_system/oauth2/token",
-    "scope": "api.example.com|read:file",
-    "authnConfiguration": {
-        "authnMethod": "CLIENT_SECRET_POST",
-        "identityType": "CLIENT",
-        "clientSecretEnvVarName": "IDAAS_CLIENT_SECRET"
-    },
-    "httpConfiguration": {
-        "connectTimeout": 5000,
-        "readTimeout": 10000
-    }
-}
-```
+`issuer` identifies the IDaaS token issuer; `tokenEndpoint` handles OAuth token requests. Use the actual values provided by your instance.
+A scope can request multiple permissions, for example `api.example.com|read:file api.example.com|write:file`,
+with the same audience in both items. `.all` covers only permissions already granted to the application.
 
-### Parameter Description
-
-| Field Name | Description |
-|------------|-------------|
-| clientId | Required, IDaaS application ID, can be viewed in the corresponding IDaaS application. |
-| idaasInstanceId | Required, IDaaS EIAM instance ID. |
-| issuer | Required, IDaaS EIAM instance Issuer endpoint, can be viewed in any M2M application under the IDaaS EIAM instance. |
-| tokenEndpoint | Required, IDaaS EIAM instance token endpoint, can be viewed in any M2M application under the IDaaS EIAM instance. |
-| scope | Required, specifies the audience identifier and permission identifier of the M2M server application to access, format is `audience\|scope`. |
-| deviceAuthorizationEndpoint | Optional, Device Code authorization endpoint. Required when `identityType=HUMAN`, used to initiate device authorization requests. |
-| developerApiEndpoint | Optional, Developer API endpoint. Used to call IDaaS Developer API. |
-| openApiEndpoint | Optional, OpenAPI endpoint. Required for `PLUGIN` authn method (the plugin calls EIAM OpenAPI `GenerateOauthToken` via this endpoint). |
-| allowInsecureEndpoint | Optional, default `false`. Escape hatch: allows `http://` endpoints. Must remain `false` in production; enabling it logs a WARN on every initialization. |
-| authnConfiguration | Authentication configuration:<br>- authnMethod: Required when `identityType=CLIENT` (not needed for `HUMAN`), authentication method. Different authentication methods require different fields, see **authnMethod Values and authnConfiguration Field Mapping** for details.<br>- identityType: Optional, default value is `CLIENT`, currently supports `CLIENT` and `HUMAN`.<br>- clientDeployEnvironment: Optional, **only** used by `PKCS7` / `OIDC` authentication methods. Values: `ALIBABA_CLOUD_ECS` (for PKCS7), `KUBERNETES` (for OIDC), `COMPUTER` (for OIDC local dev mode, requires `oidcTokenFilePath`).<br>- humanAuthenticateClientId: Optional, used only when `identityType=HUMAN`, default value is `iap_developer`.<br><br>**Case sensitivity**: `authnMethod`, `identityType`, `clientDeployEnvironment` are case-insensitive (normalized internally: `authnMethod`→lowercase, `identityType`/`clientDeployEnvironment`→uppercase). Examples use uppercase to match Alibaba Cloud's official documentation. |
-| httpConfiguration | HTTP protocol related configuration, contains 3 fields (in milliseconds):<br>- connectTimeout: Optional, maximum wait time for client to establish connection with server, default is 5000.<br>- readTimeout: Optional, maximum wait time for client to wait for server data after connection is established, default is 10000.<br>- unsafeIgnoreSslCert: Optional, default `false`. Set to `true` to disable SSL certificate verification. **For local testing only** — must remain `false` in production. |
+Keep both insecure options disabled in production. Bare endpoint hostnames are completed with HTTPS.
+Authentication, identity and deployment enum values are case-insensitive.
 
 ### authnMethod Values and authnConfiguration Field Mapping
 
-| authnMethod | Required authnConfiguration Field | authnConfiguration Field Description | Sample |
-|--------------|-----------------------------------|--------------------------------------|--------|
-| client_secret_basic | clientSecretEnvVarName | M2M client Secret env var name (sent via HTTP Basic Auth header). | `samples/obtain-token/` |
-| client_secret_post | clientSecretEnvVarName | M2M client Secret env var name (sent via form body). | `samples/obtain-token/` |
-| client_secret_jwt | clientSecretEnvVarName | M2M client Secret env var name (used as HS256 signing key for the JWT client assertion). | `samples/obtain-token/` |
-| private_key_jwt | privateKeyEnvVarName | M2M client Private Key (PEM) env var name (RS256/ES256 JWT assertion). | `samples/obtain-token/` |
-| pca | privateKeyEnvVarName, applicationFederatedCredentialName, clientX509Certificate, x509CertChains | Private CA X509: PEM private key (signs JWT) + leaf cert + intermediate chain + federated credential name. | `samples/obtain-token/` |
-| pkcs7 | applicationFederatedCredentialName, clientDeployEnvironment | PKCS#7 federation with `clientDeployEnvironment=ALIBABA_CLOUD_ECS`; SDK fetches attested document from ECS IMDS. | `samples/obtain-token/` |
-| oidc | applicationFederatedCredentialName, clientDeployEnvironment | OIDC federation with `clientDeployEnvironment=KUBERNETES`; SDK reads K8s SA Token. `COMPUTER` (local dev) additionally needs `oidcTokenFilePath` / `oidcTokenFilePathEnvVarName`. | `samples/obtain-token/` |
-| plugin | pluginName | Custom credential provider plugin name; plugin must be registered in PluginRegistry (e.g. via `import _` anonymous import). | [alibabacloud plugin](https://github.com/cloud-idaas/idaas-go-core-alibabacloud-authentication-plugin) |
-| (identityType=HUMAN) | humanAuthenticateClientId | Device Code human login. Do not set `authnMethod`; set `identityType=HUMAN` + `humanAuthenticateClientId` (default `iap_developer`) and top-level `deviceAuthorizationEndpoint`. | `samples/device-code/` |
+The fields below belong to `authnConfiguration`.
 
-> Refresh Token renewal and Token Exchange (RFC 8693) are not authnMethods — see `samples/refresh-token/` and `samples/token-exchange/`.
+| `authnMethod` | Required fields / source |
+| --- | --- |
+| `client_secret_basic` / `client_secret_post` / `client_secret_jwt` | `clientSecretEnvVarName`; HTTP Basic, form secret, or HS256 assertion |
+| `private_key_jwt` | `privateKeyEnvVarName`; RSA PEM key, RS256 |
+| `pca` | `privateKeyEnvVarName`, `applicationFederatedCredentialName`, `clientX509Certificate` and `x509CertChains`; leaf PEM plus 1–5 intermediate certificates; RSA or P-256/P-384/P-521 |
+| `pkcs7` | `applicationFederatedCredentialName` and `clientDeployEnvironment=ALIBABA_CLOUD_ECS` or `AWS_EC2`; instance identity |
+| `oidc` | `applicationFederatedCredentialName` and `clientDeployEnvironment`: `KUBERNETES`, `COMPUTER`, `AZURE_VM` or `GOOGLE_VM` |
+| `plugin` | `pluginName` matching a registered plugin's `GetName()` |
 
-## Configuration Examples
-
-All authentication methods share the top-level structure shown in [Configuration File Description](#configuration-file-description); only the `authnConfiguration` block differs — see the [authnMethod Field Mapping](#authnmethod-values-and-authnconfiguration-field-mapping) table for each method's required fields. The two methods below add extra top-level fields, so their full examples are given separately.
+PEM is a text encoding with `BEGIN ...` / `END ...` markers. Private-key environment variables accept PEM text or a key-file path.
+For PCA, the leaf certificate represents the application; intermediate CA certificates connect it to the root CA trusted by IDaaS. A root certificate cannot replace the leaf certificate.
+Kubernetes OIDC uses the mounted ServiceAccount token unless an explicit file source is configured.
+`COMPUTER` requires `oidcTokenFilePath` or `oidcTokenFilePathEnvVarName`.
+For cloud setup and source injection, see the [configuration and migration guide](docs/core-parity-migration.md).
 
 ### Human Device Code Login Configuration Example
 
-For CLI tools or input-constrained devices where a human user logs in via a browser on another device.
+Use the common top-level fields plus `deviceAuthorizationEndpoint`, and replace
+`authnConfiguration` with:
 
 ```json
 {
-    "clientId": "app_xxx",
-    "idaasInstanceId": "idaas_xxx",
-    "issuer": "https://xxx/api/v2/iauths_system/oauth2",
-    "tokenEndpoint": "https://xxx/api/v2/iauths_system/oauth2/token",
-    "deviceAuthorizationEndpoint": "https://xxx/api/v2/iauths_system/oauth2/device_authorization",
-    "scope": "api.example.com|read:file",
-    "authnConfiguration": {
-        "identityType": "HUMAN",
-        "humanAuthenticateClientId": "iap_developer"
-    }
+  "identityType": "HUMAN",
+  "humanAuthenticateClientId": "iap_developer"
 }
 ```
 
+Device Code is useful when the program does not directly receive a browser login callback: it obtains
+a verification URI and short-lived user code, the user enters the code and authorizes in a browser,
+and the SDK polls for the result. `humanAuthenticateClientId` identifies the human-login client;
+replace or confirm `iap_developer` against your actual configuration.
+
+Omit `authnMethod`. Login starts when credentials are requested.
+The default callback displays the verification URI and user code on stdout.
+Server integrations must set `factory.GetInstance().WithUserCodeHandler(...)` before initialization.
+Upgrading from an unbound HUMAN disk cache requires one fresh authorization.
+
 ### Plugin Configuration Example
 
-The `plugin` authentication method delegates credential acquisition entirely to an external plugin. The SDK does not make any HTTP requests — the plugin handles everything.
-
-**Step 1**: Install the plugin module (e.g. Alibaba Cloud plugin):
-
-```bash
-go get github.com/cloud-idaas/idaas-go-core-alibabacloud-authentication-plugin
-```
-
-**Step 2**: Anonymous import in your `main` package to trigger auto-registration:
+Install and register the plugin before initialization; for the official Alibaba Cloud plugin:
 
 ```go
 import _ "github.com/cloud-idaas/idaas-go-core-alibabacloud-authentication-plugin"
 ```
 
-**Step 3**: Configuration file:
-
-```json
-{
-    "clientId": "app_xxx",
-    "idaasInstanceId": "idaas_xxx",
-    "issuer": "https://xxx/api/v2/iauths_system/oauth2",
-    "tokenEndpoint": "https://xxx/api/v2/iauths_system/oauth2/token",
-    "scope": "api.example.com|read:file",
-    "openApiEndpoint": "eiam.cn-hangzhou.aliyuncs.com",
-    "authnConfiguration": {
-        "authnMethod": "PLUGIN",
-        "identityType": "CLIENT",
-        "pluginName": "alibabacloudPluginCredentialProvider"
-    }
-}
-```
-
-> `pluginName` must match `PluginCredentialProvider.GetName()`; `openApiEndpoint` is required (the plugin calls EIAM OpenAPI `GenerateOauthToken`); Alibaba Cloud AK/SK load automatically via the default credential chain (env vars > ECS metadata > `~/.aliyun/config.json`).
-
-See [samples/README.md](samples/README.md) for full scenario details and run instructions.
-
-## Code Integration
-
-### SDK Initialization
-
-Initialize the factory with configuration:
-
-```go
-package main
-
-import (
-    "fmt"
-    "github.com/cloud-idaas/idaas-go-core-sdk/factory"
-)
-
-func main() {
-    // Initialize factory (loads config, validates, and prefetches token)
-    err := factory.Init()
-    if err != nil {
-        panic(err)
-    }
-
-    // Get credential provider
-    provider, err := factory.GetIDaaSCredentialProvider()
-    if err != nil {
-        panic(err)
-    }
-
-    // Get access token
-    cred, err := provider.GetCredential()
-    if err != nil {
-        panic(err)
-    }
-
-    fmt.Println("Access Token:", cred.GetAccessToken())
-}
-```
-
-> **Important Notes**:
-> - `factory.Init()` must complete before any `GetIDaaSCredentialProvider` call; it is idempotent (re-calling is a no-op; re-init with a different config requires `factory.Reset()` first). Configuration validation (Defaulting → Normalize → Validate) fails fast on missing/invalid config.
-> - Init ends with a **fault-tolerant prefetch** of the configured scope's Access Token: on failure it only logs WARN and does **not block startup**, so transient network issues can't make the process unstartable; the first `GetCredential()` then triggers a refresh.
-
-### Get Access Token
-
-After initialization, call `provider.GetCredential()` (a cache hit issues no HTTP request). The full call sequence is shown in [SDK Initialization](#sdk-initialization); the access token is Bearer type, obtained via `cred.GetAccessToken()`.
+Set `authnMethod=PLUGIN` and `pluginName=alibabacloudPluginCredentialProvider`.
+That plugin also needs the top-level `openApiEndpoint` and uses its credential chain.
+Generic plugins need no OpenAPI endpoint. Match the plugin release to the Core return contract;
+see [plugin migration](docs/core-parity-migration.md#compatibility).
 
 ## Token Exchange
 
-Token Exchange (RFC 8693) allows you to exchange a subject token for a new access token with different scopes or audiences. This is useful for token downgrading and service-to-service access scenarios.
-
-### Basic Token Exchange
-
-Assuming the factory is already initialized (see [SDK Initialization](#sdk-initialization)):
+Token exchange obtains a new token using an existing one; server policy determines whether exchange is allowed and which permissions result.
+With the factory initialized, import `fmt`, `os` and `github.com/cloud-idaas/idaas-go-core-sdk/provider`,
+provide `IDAAS_SUBJECT_TOKEN` through the runtime environment, and call:
 
 ```go
-subjectToken := "your_subject_token_here"
-
-// Get token exchange provider (factory reads client_secret from env)
 tokenExchangeProvider, err := factory.GetIDaaSTokenExchangeCredentialProvider()
 if err != nil {
-    panic(err)
+    panic("IDaaS exchange provider unavailable")
 }
-
-// Perform token exchange
-cred, err := tokenExchangeProvider.ExchangeToken(provider.TokenExchangeRequest{
+subjectToken := os.Getenv("IDAAS_SUBJECT_TOKEN")
+if subjectToken == "" {
+    panic("IDAAS_SUBJECT_TOKEN is required")
+}
+exchangedCredential, err := tokenExchangeProvider.ExchangeToken(provider.TokenExchangeRequest{
     SubjectToken: subjectToken,
 })
 if err != nil {
-    panic(err)
+    panic("IDaaS token exchange failed")
 }
-
-fmt.Println("Exchanged Access Token:", cred.GetAccessToken())
+fmt.Printf("Exchange succeeded; expires_in=%d seconds\n", exchangedCredential.GetExpiresIn())
 ```
 
-### Token Exchange Parameters
+`subjectToken` is the original token, `tokenExchangeProvider` performs the exchange, and
+`exchangedCredential` is the result. Use `exchangedCredential.GetAccessToken()` for the target API.
+In delegation, an actor is another identity acting on behalf of the subject; declare it with `ActorToken` and its type.
 
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| SubjectToken | string | Yes | The token to be exchanged |
-| SubjectTokenType | string | No | Token type URI (defaults to `urn:ietf:params:oauth:token-type:access_token`) |
-| ActorToken | string | No | Actor token for delegated authorization (optional) |
-| ActorTokenType | string | No | Actor token type URI |
-| RequestedTokenType | string | No | Desired token type for the response |
-| Scope | string | No | Requested scope for the exchanged token |
+`SubjectToken` is required. Optional fields are `SubjectTokenType`, `ActorToken`,
+`ActorTokenType`, `RequestedTokenType`, `Scope`, `Audience`, `Authentication` and `AdditionalForm`.
+The default subject type is Access Token; absent scope uses the provider default.
 
-### Use Cases
-
-1. **Token Downgrading**: Exchange a token with broader permissions for a token with limited scope
-2. **Service-to-Service Access**: Pass the same user identity between services to obtain required access tokens
-
-## Integration Tests
-
-`integration/` contains end-to-end tests that request a real token from an IDaaS endpoint, one per `authnMethod`. The package is gated behind the `integration` build tag, so plain `go test ./...` (and CI) never issues real requests. See [integration/README.md](integration/README.md) for setup steps, run commands, and known limitations.
+Use `factory.NewTokenExchangeProvider(cfg, client)` for independent exchange without
+machine-token initialization, and call `Close()` when finished.
+Delegation requires an explicit actor type; see [authentication and exchange](docs/core-parity-migration.md#authentication-and-exchange).
 
 ## Troubleshooting (Error Code Reference)
 
-Every SDK error carries an `ErrorCode()` (match with `errors.As` against the `interface{ ErrorCode() string }` contract). The table maps each code to its cause and the action to take.
+| Code / symptom | Check |
+| --- | --- |
+| `*NotFound`, `LoadConfigFileFailed` | Required configuration, file path and credential environment variables |
+| `InvalidScope`, `MultipleAudienceNotSupported` | Scope format and single audience |
+| `UnsupportedAuthenticationMethod` / `UnsupportedClientDeployEnvironment` | Supported method and environment in the table above |
+| `DnsLookupFailed`, `ConnectTimeOut`, `ReadTimeOut` | DNS, routing, endpoint and configured timeouts |
+| `TlsHandshakeFailed` | CA chain, hostname and clock |
+| `invalid_client_credential` / OAuth rejection | Application authentication method, credential and federation trust |
+| `InvalidExpiresIn`, `InvalidExpiresAt`, `InvalidTokenType` | Token response fields |
+| `ClientRequestCanceled` | Caller cancellation/deadline; inspect with `errors.Is` |
+| `CachedRefreshInBackoff` | Previous refresh failure and retry backoff |
 
-### Configuration / startup (fail-fast at `Initialize`)
+Use `errors.As` for typed errors and `ErrorCode()`. Raw bodies, full descriptions,
+unwrapped causes, token getters and JSON serialization may contain credentials; do not log them.
+See [error diagnostics](docs/core-parity-migration.md#error-diagnostics).
 
-| Code | Cause | Action |
-| --- | --- | --- |
-| `IDaaSCredentialProviderFactoryNotInit` | `factory.Init` not called or `Reset` cleared the singleton | Call `factory.Init` / `InitWithConfig` before any `GetIDaaSCredentialProvider` |
-| `ClientConfigurationNotFound` | `nil` config passed to `InitWithConfig` | Pass a non-nil `*config.IDaaSClientConfig` |
-| `IDaaSInstanceIdNotFound` / `ClientIdNotFound` / `TokenEndpointNotFound` / `DeviceAuthorizationEndpointNotFound` / `AuthnConfigurationNotFound` | Required config field missing | Fill the field in `config.json` |
-| `InvalidEndpointScheme` / `InvalidEndpointFormat` | `tokenEndpoint` / `issuerEndpoint` not `https://` or not a valid absolute URL | Use an `https://` absolute URL; bare hosts are auto-completed to `https://` |
-| `InsecureTLSDisallowed` (Experimental) | `WithTLSEnforcement()` is on and `unsafeIgnoreSslCert=true` | Remove `unsafeIgnoreSslCert` from config for production, or drop `WithTLSEnforcement()` for test/mock-server use |
-| `LoadConfigFileFailed` | `config.json` unreadable or invalid JSON | Check file path, permissions, JSON syntax |
-| `InvalidScope` / `MultipleAudienceNotSupported` / `InvalidStaleValueBehavior` / `UnsupportedIdentityType` / `UnsupportedAuthenticationMethod` | Unsupported enum value | Use a supported value (see [Parameter Description](#parameter-description)) |
-| `*EnvVarNameNotFound` / `*NotFound` / `PrivateKeyInvalid` | Credential material missing/invalid | Set the named env var to a valid value; for private key, provide valid PEM/PKCS#8 |
+## Documentation
 
-### Runtime (HTTP / token / cache)
-
-| Code | Cause | Action |
-| --- | --- | --- |
-| `ConnectTimeOut` / `ReadTimeOut` | Network timeout | Check connectivity to `tokenEndpoint`; raise `httpConfiguration.connectTimeout`/`readTimeout` if legitimate |
-| `DnsLookupFailed` | DNS unresolvable | Check VPC DNS / hosts |
-| `TlsHandshakeFailed` | TLS / cert validation failed | Check CA chain, endpoint cert, clock skew |
-| `ConnectionReset` / `ResponseTruncated` | TCP RST / premature EOF | Retry; if persistent, check LB / proxy |
-| `ResponseTooLarge` | Response exceeded client hard cap | Suspect malicious/faulty IdP; capture and report |
-| `InvalidURL` | Request URL unparseable | Config or base-URL issue |
-| `AccessTokenNotFound` | Token response missing `access_token` | IdP misbehaving; capture the (redacted) response |
-| `InvalidExpiresIn` | `expires_in` ≤ 0 → degraded cache | Check IdP; temporary — next refresh recovers |
-| `ClientRequestCanceled` (Experimental) | Caller cancelled `context` before the credential request completed | Expected when caller timeout/deadline hit; `errors.Is(err, context.Canceled)` / `context.DeadlineExceeded` distinguishes the reason |
-| `CachedRefreshInBackoff` (Experimental) | BLOCK-mode stale request short-circuited within the 10s backoff window after a failed refresh | Retry shortly; protects the IdP from a refresh stampede |
-| `CachedResultStale` | Stale cached value returned as degradation | Investigate upstream refresh failures |
-| `RefreshPanicRecovered` (Experimental) | A refresh goroutine panicked and was recovered; the error carries the recovered value as a string in the message | Treat as an SDK bug — capture logs and report; refresh resumes on next call |
-| `GcpVmIdentityTokenFetchFailed` / `AzureVmIdentityTokenFetchFailed` / `*Empty` / `AzureVmIdentityTokenInvalidJson` | Cloud metadata service fetch failed | Verify the workload is on the claimed cloud VM and the IMDS endpoint is reachable |
-| `OAuth2Error` (`OAuth2Failed`) | OAuth2 error response with no standard `error` field | Inspect the IdP response; check `clientId`/`scope`/`audience` |
-| `UnexpectedError` | Internal unhandled branch | Treat as SDK bug — report with logs |
+- [Configuration and migration](docs/core-parity-migration.md): refresh policies, extensions, timeouts and User-Agent.
+- [Samples](samples/README.md): four runnable programs.
+- [Integration tests](integration/README.md): setup and scenario reference.
+- [Contributing](CONTRIBUTING.md) · [Releases](RELEASE.md) · [Security policy](SECURITY.md).
 
 ## Support and Feedback
 
-- **Issue Feedback**: If you have questions or suggestions, please submit a [GitHub Issue](https://github.com/cloud-idaas/idaas-go-core-sdk/issues)
-- **Security Vulnerabilities**: Please report privately via [GitHub Security Advisories](https://github.com/cloud-idaas/idaas-go-core-sdk/security/advisories/new) instead of opening a public issue
+Use [GitHub Issues](https://github.com/cloud-idaas/idaas-go-core-sdk/issues) for bugs and feature requests.
+Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/cloud-idaas/idaas-go-core-sdk/security/advisories/new).
 
 ## License
 
-This project is licensed under the [Apache License 2.0](LICENSE).
+[Apache License 2.0](LICENSE).

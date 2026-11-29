@@ -51,8 +51,8 @@ func TestRedactKV_TokenValueUnderNonSensitiveKey(t *testing.T) {
 	if val == tok {
 		t.Error("token value under non-sensitive key should be redacted, but leaked verbatim")
 	}
-	if !strings.HasPrefix(val, "eyJhbG") {
-		t.Errorf("redacted value should retain 6-rune prefix, got %q", val)
+	if strings.Contains(val, "eyJhbG") || strings.Contains(val, "sha256=") {
+		t.Errorf("redacted value leaked a credential prefix or digest: %q", val)
 	}
 }
 
@@ -73,7 +73,7 @@ func TestRedactKV_SensitiveKeyNotDoubleProcessed(t *testing.T) {
 	val := got[1].(string)
 	// 敏感 key 命中后已 Redact,值形态 pass 应 skip(continue),不二次处理。
 	if !strings.Contains(val, "len=") {
-		t.Errorf("sensitive key should be redacted once with len/sha256 metadata, got %q", val)
+		t.Errorf("sensitive key should be redacted once with length metadata, got %q", val)
 	}
 }
 

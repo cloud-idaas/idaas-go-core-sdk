@@ -140,8 +140,8 @@ func makeBoundaryDeviceCodeJSON(deviceCode string, expiresIn, interval int64) []
 	return b
 }
 
-// writeBoundaryCacheFile writes a token response as JSON to a cache file.
-func writeBoundaryCacheFile(t *testing.T, cachePath, tokVal, rtVal string, expiresIn int64, receivedAt time.Time) {
+// writeBoundaryCacheFile writes a credential bound to its provider context.
+func writeBoundaryCacheFile(t *testing.T, p *HumanFederatedOidcTokenProvider, tokVal, rtVal string, expiresIn int64, receivedAt time.Time) {
 	t.Helper()
 	var token credential.IDaaSTokenResponse
 	token.AccessToken = tokVal
@@ -149,8 +149,8 @@ func writeBoundaryCacheFile(t *testing.T, cachePath, tokVal, rtVal string, expir
 	token.ExpiresIn = expiresIn
 	token.RefreshToken = rtVal
 	token.ReceivedAt = receivedAt
-	data, _ := json.Marshal(&token)
-	if err := os.WriteFile(cachePath, data, 0o600); err != nil {
+	p.writeToLocalCache(&token)
+	if _, err := os.Stat(p.localHumanCachePath); err != nil {
 		t.Fatalf("failed to write cache file: %v", err)
 	}
 }
@@ -283,11 +283,11 @@ func TestBoundary_HumanProvider_DefaultCachePath_NoTraversal(t *testing.T) {
 func TestBoundary_TryReuseLocalCache_ValidCache(t *testing.T) {
 	tmpDir := t.TempDir()
 	cachePath := filepath.Join(tmpDir, "cache.json")
-	writeBoundaryCacheFile(t, cachePath, "test-cached-1", "test-rt-1", 3600, time.Now())
 
 	p := &HumanFederatedOidcTokenProvider{
 		localHumanCachePath: cachePath,
 	}
+	writeBoundaryCacheFile(t, p, "test-cached-1", "test-rt-1", 3600, time.Now())
 
 	result, cacheErr := p.tryReuseLocalCache(context.Background())
 	if result == nil {
@@ -338,7 +338,6 @@ func TestBoundary_TryReuseLocalCache_ExpiringTokenWithRefresh(t *testing.T) {
 
 	// ExpiresIn=100, ReceivedAt = now - 90s → token expires in ~10s
 	// threshold = 100/3 ≈ 33s, expiryTime = now+10 < now+33 → WillSoonExpire = true
-	writeBoundaryCacheFile(t, cachePath, "test-old-1", "test-old-rt-1", 100, time.Now().Add(-90*time.Second))
 
 	mock := &mockAuthHttpClient{
 		executeFn: func(req *domain.HttpRequest) (*domain.HttpResponse, error) {
@@ -356,6 +355,7 @@ func TestBoundary_TryReuseLocalCache_ExpiringTokenWithRefresh(t *testing.T) {
 		httpClient:          mock,
 		oauth2Util:          oauth2.NewOAuth2TokenUtil(mock),
 	}
+	writeBoundaryCacheFile(t, p, "test-old-1", "test-old-rt-1", 100, time.Now().Add(-90*time.Second))
 
 	result, cacheErr := p.tryReuseLocalCache(context.Background())
 	if result == nil {
@@ -373,12 +373,12 @@ func TestBoundary_TryReuseLocalCache_ExpiringTokenWithRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to read cache file after refresh: %v", err)
 	}
-	var readBack credential.IDaaSTokenResponse
-	if err := json.Unmarshal(cacheData, &readBack); err != nil {
+	var stored humanCredentialCache
+	if err := json.Unmarshal(cacheData, &stored); err != nil {
 		t.Fatalf("failed to unmarshal cache: %v", err)
 	}
-	if readBack.AccessToken != "test-refreshed-1" {
-		t.Errorf("expected cache to contain refreshed tok, got '%s'", readBack.AccessToken)
+	if stored.Token == nil || stored.Token.AccessToken != "test-refreshed-1" {
+		t.Errorf("expected cache to contain refreshed credential, got %v", stored.Token)
 	}
 }
 
@@ -391,7 +391,6 @@ func TestBoundary_TryReuseLocalCache_RefreshTokenPreserved(t *testing.T) {
 	cachePath := filepath.Join(tmpDir, "cache.json")
 
 	// ExpiresIn=100, ReceivedAt = now - 90s → token expires in ~10s → WillSoonExpire = true
-	writeBoundaryCacheFile(t, cachePath, "old-tok", "old-rt", 100, time.Now().Add(-90*time.Second))
 
 	mock := &mockAuthHttpClient{
 		executeFn: func(req *domain.HttpRequest) (*domain.HttpResponse, error) {
@@ -410,6 +409,7 @@ func TestBoundary_TryReuseLocalCache_RefreshTokenPreserved(t *testing.T) {
 		httpClient:          mock,
 		oauth2Util:          oauth2.NewOAuth2TokenUtil(mock),
 	}
+	writeBoundaryCacheFile(t, p, "old-tok", "old-rt", 100, time.Now().Add(-90*time.Second))
 
 	result, err := p.tryReuseLocalCache(context.Background())
 	if err != nil {
@@ -432,8 +432,6 @@ func TestBoundary_TryReuseLocalCache_InvalidGrantReturnsNilNoErr(t *testing.T) {
 	tmpDir := t.TempDir()
 	cachePath := filepath.Join(tmpDir, "cache.json")
 
-	writeBoundaryCacheFile(t, cachePath, "old-tok", "old-rt", 100, time.Now().Add(-90*time.Second))
-
 	mock := &mockAuthHttpClient{
 		executeFn: func(req *domain.HttpRequest) (*domain.HttpResponse, error) {
 			return &domain.HttpResponse{
@@ -450,6 +448,7 @@ func TestBoundary_TryReuseLocalCache_InvalidGrantReturnsNilNoErr(t *testing.T) {
 		httpClient:          mock,
 		oauth2Util:          oauth2.NewOAuth2TokenUtil(mock),
 	}
+	writeBoundaryCacheFile(t, p, "old-tok", "old-rt", 100, time.Now().Add(-90*time.Second))
 
 	result, err := p.tryReuseLocalCache(context.Background())
 	if result != nil {
@@ -465,8 +464,6 @@ func TestBoundary_TryReuseLocalCache_TransientErrPropagates(t *testing.T) {
 	tmpDir := t.TempDir()
 	cachePath := filepath.Join(tmpDir, "cache.json")
 
-	writeBoundaryCacheFile(t, cachePath, "old-tok", "old-rt", 100, time.Now().Add(-90*time.Second))
-
 	mock := &mockAuthHttpClient{
 		executeFn: func(req *domain.HttpRequest) (*domain.HttpResponse, error) {
 			return nil, errors.New("connection reset by peer")
@@ -480,6 +477,7 @@ func TestBoundary_TryReuseLocalCache_TransientErrPropagates(t *testing.T) {
 		httpClient:          mock,
 		oauth2Util:          oauth2.NewOAuth2TokenUtil(mock),
 	}
+	writeBoundaryCacheFile(t, p, "old-tok", "old-rt", 100, time.Now().Add(-90*time.Second))
 
 	result, err := p.tryReuseLocalCache(context.Background())
 	if result != nil {
@@ -594,10 +592,14 @@ func TestBoundary_WriteToLocalCache(t *testing.T) {
 		t.Fatalf("expected cache file to be written: %v", err)
 	}
 
-	var readBack credential.IDaaSTokenResponse
-	if err := json.Unmarshal(data, &readBack); err != nil {
+	var stored humanCredentialCache
+	if err := json.Unmarshal(data, &stored); err != nil {
 		t.Fatalf("failed to unmarshal written cache: %v", err)
 	}
+	if stored.Token == nil {
+		t.Fatal("persisted credential missing")
+	}
+	readBack := stored.Token
 	if readBack.AccessToken != "test-write-tok" {
 		t.Errorf("expected 'test-write-tok', got '%s'", readBack.AccessToken)
 	}

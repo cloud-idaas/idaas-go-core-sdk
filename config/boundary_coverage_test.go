@@ -14,6 +14,7 @@ import (
 // Individual tests mutate specific fields to trigger the branch under test.
 func validBaseConfig() *IDaaSClientConfig {
 	return &IDaaSClientConfig{
+		Scope:          "api://test.example.com|read",
 		ClientId:       "test_client_id",
 		InstanceId:     "test_instance_id",
 		IssuerEndpoint: "https://test.example.com/oauth2",
@@ -254,7 +255,7 @@ func TestBoundaryOptionalEndpointRejection(t *testing.T) {
 // plugin with PluginName but missing OpenApiEndpoint
 // ---------------------------------------------------------------------------
 
-func TestBoundaryPluginMissingOpenApi(t *testing.T) {
+func TestBoundaryGenericPluginWithoutOpenApi(t *testing.T) {
 	cfg := validBaseConfig()
 	cfg.AuthnConfiguration.AuthnMethod = enums.TokenAuthnMethodPlugin
 	cfg.AuthnConfiguration.ClientSecretEnvVarName = ""
@@ -262,8 +263,8 @@ func TestBoundaryPluginMissingOpenApi(t *testing.T) {
 	cfg.OpenApiEndpoint = ""
 	v := NewConfigValidator()
 	err := v.Validate(cfg)
-	if err == nil {
-		t.Fatalf("expected error for plugin without openApiEndpoint, got nil")
+	if err != nil {
+		t.Fatalf("generic plugin must not require openApiEndpoint: %v", err)
 	}
 }
 

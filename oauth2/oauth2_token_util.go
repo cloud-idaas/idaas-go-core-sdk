@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/base64"
 	"net/url"
+	"strings"
+	"time"
 
 	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
 	"github.com/cloud-idaas/idaas-go-core-sdk/credential"
 	"github.com/cloud-idaas/idaas-go-core-sdk/domain"
+	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
 	"github.com/cloud-idaas/idaas-go-core-sdk/http"
 )
 
@@ -35,14 +38,14 @@ func setIfNotEmpty(values url.Values, key, value string) {
 	}
 }
 
-// basicAuthHeader 构造 RFC 6749 / RFC 2617 的 HTTP Basic Authorization 头。
-//
-// 规范要求 client_id 与 client_secret 在拼接前各自做 application/x-www-form-urlencoded
-// 编码再 base64。对纯字母数字的凭证是 no-op，但对含 ':' / '+' / 空格 / '=' 等保留字符的
-// 凭证能避免 basic 头被截断或冒号定位错误。与 internal/implementation.buildClientAuthentication
-// 的 client_secret_basic 分支保持一致，消除两处实现的编码口径分歧。
+// basicAuthHeader shares the raw UTF-8 IDaaS Basic encoding.
 func basicAuthHeader(clientId, clientSecret string) string {
-	encoded := url.QueryEscape(clientId) + ":" + url.QueryEscape(clientSecret)
+	return BasicAuthHeader(clientId, clientSecret)
+}
+
+// BasicAuthHeader follows the IDaaS raw UTF-8 credential contract.
+func BasicAuthHeader(clientId, clientSecret string) string {
+	encoded := clientId + ":" + clientSecret
 	return "Basic " + base64.StdEncoding.EncodeToString([]byte(encoded))
 }
 
@@ -53,32 +56,20 @@ func (u *OAuth2TokenUtil) GetTokenByClientCredentials(
 	clientSecret string,
 	scope string,
 ) (*credential.IDaaSTokenResponse, error) {
-	form := url.Values{}
-	form.Set(constants.ParamClientID, clientId)
-	form.Set(constants.ParamClientSecret, clientSecret)
-	form.Set(constants.ParamGrantType, constants.GrantTypeClientCredentials)
-	setIfNotEmpty(form, constants.ParamScope, scope)
-	return u.postFormForTokenResponse(tokenEndpoint, form.Encode())
+	return u.GetTokenByClientCredentialsWithContext(context.Background(), tokenEndpoint, clientId, clientSecret, scope)
 }
 
 // GetTokenByClientCredentialsBasic 通过 client_credentials 获取令牌（client_secret_basic 方式，使用 HTTP Basic Auth）
 //
 // HTTP Basic Auth 头与 form body 同时携带 grant_type=client_credentials。
-// 这里独立保留方法体（而非走 helper），因为它需要额外的 Authorization 头。
+// The context-aware implementation constructs the shared form and Authorization header.
 func (u *OAuth2TokenUtil) GetTokenByClientCredentialsBasic(
 	tokenEndpoint string,
 	clientId string,
 	clientSecret string,
 	scope string,
 ) (*credential.IDaaSTokenResponse, error) {
-	form := url.Values{}
-	form.Set(constants.ParamGrantType, constants.GrantTypeClientCredentials)
-	setIfNotEmpty(form, constants.ParamScope, scope)
-
-	auth := basicAuthHeader(clientId, clientSecret)
-	return u.postFormWithHeadersForTokenResponse(tokenEndpoint, form.Encode(), map[string]string{
-		"Authorization": auth,
-	})
+	return u.GetTokenByClientCredentialsBasicWithContext(context.Background(), tokenEndpoint, clientId, clientSecret, scope)
 }
 
 // GetTokenByJwtBearer 通过 jwt-bearer grant 获取令牌
@@ -88,12 +79,7 @@ func (u *OAuth2TokenUtil) GetTokenByJwtBearer(
 	assertion string,
 	scope string,
 ) (*credential.IDaaSTokenResponse, error) {
-	form := url.Values{}
-	form.Set(constants.ParamClientID, clientId)
-	form.Set(constants.ParamGrantType, constants.GrantTypeJwtBearer)
-	form.Set(constants.ParamAssertion, assertion)
-	setIfNotEmpty(form, constants.ParamScope, scope)
-	return u.postFormForTokenResponse(tokenEndpoint, form.Encode())
+	return u.GetTokenByJwtBearerWithContext(context.Background(), tokenEndpoint, clientId, assertion, scope)
 }
 
 // GetTokenByClientCredentialsJwtAssertion 通过 client_credentials + JWT 客户端断言获取令牌
@@ -112,13 +98,7 @@ func (u *OAuth2TokenUtil) GetTokenByClientCredentialsJwtAssertion(
 	clientAssertion string,
 	scope string,
 ) (*credential.IDaaSTokenResponse, error) {
-	form := url.Values{}
-	form.Set(constants.ParamClientID, clientId)
-	form.Set(constants.ParamGrantType, constants.GrantTypeClientCredentials)
-	form.Set(constants.ParamClientAssertionType, constants.AssertionTypeJwtBearer)
-	form.Set(constants.ParamClientAssertion, clientAssertion)
-	setIfNotEmpty(form, constants.ParamScope, scope)
-	return u.postFormForTokenResponse(tokenEndpoint, form.Encode())
+	return u.GetTokenByClientCredentialsJwtAssertionWithContext(context.Background(), tokenEndpoint, clientId, clientAssertion, scope)
 }
 
 // GetTokenByX509JwtBearer 通过 PrivateCA X509 证书 + JWT 客户端断言获取令牌（PCA）
@@ -135,16 +115,7 @@ func (u *OAuth2TokenUtil) GetTokenByX509JwtBearer(
 	federatedCredentialName string,
 	scope string,
 ) (*credential.IDaaSTokenResponse, error) {
-	form := url.Values{}
-	form.Set(constants.ParamClientID, clientId)
-	form.Set(constants.ParamGrantType, constants.GrantTypeClientCredentials)
-	form.Set(constants.ParamClientAssertionType, constants.AssertionTypeX509JwtBearer)
-	form.Set(constants.ParamClientAssertion, clientAssertion)
-	form.Set(constants.ParamClientX509, clientX509)
-	setIfNotEmpty(form, constants.ParamClientX509Chain, clientX509Chain)
-	setIfNotEmpty(form, constants.ParamApplicationFederatedCredentialName, federatedCredentialName)
-	setIfNotEmpty(form, constants.ParamScope, scope)
-	return u.postFormForTokenResponse(tokenEndpoint, form.Encode())
+	return u.GetTokenByX509JwtBearerWithContext(context.Background(), tokenEndpoint, clientId, clientAssertion, clientX509, clientX509Chain, federatedCredentialName, scope)
 }
 
 // GetTokenWithPKCS7AttestedDocument 通过 PKCS7 attested document 获取令牌（PKCS7 联邦认证）
@@ -166,14 +137,7 @@ func (u *OAuth2TokenUtil) GetTokenWithPKCS7AttestedDocument(
 	pkcs7AttestedDocument string,
 	scope string,
 ) (*credential.IDaaSTokenResponse, error) {
-	form := url.Values{}
-	form.Set(constants.ParamClientID, clientId)
-	form.Set(constants.ParamGrantType, constants.GrantTypeClientCredentials)
-	form.Set(constants.ParamApplicationFederatedCredentialName, federatedCredentialName)
-	form.Set(constants.ParamClientAssertionType, constants.AssertionTypePkcs7Bearer)
-	form.Set(constants.ParamClientAssertion, pkcs7AttestedDocument)
-	setIfNotEmpty(form, constants.ParamScope, scope)
-	return u.postFormForTokenResponse(tokenEndpoint, form.Encode())
+	return u.GetTokenWithPKCS7AttestedDocumentWithContext(context.Background(), tokenEndpoint, clientId, federatedCredentialName, pkcs7AttestedDocument, scope)
 }
 
 // GetTokenWithOIDCFederatedCredential 通过 OIDC token 获取令牌（OIDC 联邦认证）
@@ -195,14 +159,7 @@ func (u *OAuth2TokenUtil) GetTokenWithOIDCFederatedCredential(
 	oidcToken string,
 	scope string,
 ) (*credential.IDaaSTokenResponse, error) {
-	form := url.Values{}
-	form.Set(constants.ParamClientID, clientId)
-	form.Set(constants.ParamGrantType, constants.GrantTypeClientCredentials)
-	form.Set(constants.ParamApplicationFederatedCredentialName, federatedCredentialName)
-	form.Set(constants.ParamClientAssertionType, constants.AssertionTypeIdTokenBearer)
-	form.Set(constants.ParamClientAssertion, oidcToken)
-	setIfNotEmpty(form, constants.ParamScope, scope)
-	return u.postFormForTokenResponse(tokenEndpoint, form.Encode())
+	return u.GetTokenWithOIDCFederatedCredentialWithContext(context.Background(), tokenEndpoint, clientId, federatedCredentialName, oidcToken, scope)
 }
 
 // GetTokenByRefreshToken 通过 refresh_token 获取新令牌
@@ -298,20 +255,70 @@ func (u *OAuth2TokenUtil) TokenExchangeWithClientAuthWithContext(
 	requestedTokenType string,
 	scope string,
 ) (*credential.IDaaSTokenResponse, error) {
+	return u.TokenExchangeWithParametersWithContext(ctx, tokenEndpoint, auth, TokenExchangeParameters{
+		SubjectToken: subjectToken, SubjectTokenType: subjectTokenType,
+		ActorToken: actorToken, ActorTokenType: actorTokenType,
+		RequestedTokenType: requestedTokenType, Scope: scope,
+	})
+}
+
+// TokenExchangeParameters contains the protocol fields of an exchange request.
+// Values are sent as supplied; provider-level defaults are applied by the caller.
+// AdditionalForm cannot override protocol or client authentication parameters.
+type TokenExchangeParameters struct {
+	SubjectToken       string
+	SubjectTokenType   string
+	ActorToken         string
+	ActorTokenType     string
+	RequestedTokenType string
+	Scope              string
+	Audience           string
+	AdditionalForm     url.Values
+}
+
+// TokenExchangeWithParametersWithContext preserves explicit authentication and
+// extension fields without allowing extensions to override protocol parameters.
+func (u *OAuth2TokenUtil) TokenExchangeWithParametersWithContext(
+	ctx context.Context,
+	tokenEndpoint string,
+	auth ClientAuthentication,
+	params TokenExchangeParameters,
+) (*credential.IDaaSTokenResponse, error) {
 	form := url.Values{}
 	for k, v := range auth.Form {
 		form[k] = append([]string(nil), v...)
 	}
-	form.Set(constants.ParamGrantType, constants.GrantTypeTokenExchange)
-	form.Set(constants.ParamSubjectToken, subjectToken)
-	form.Set(constants.ParamSubjectTokenType, subjectTokenType)
-	if actorToken != "" {
-		form.Set(constants.ParamActorToken, actorToken)
-		form.Set(constants.ParamActorTokenType, actorTokenType)
+	for k, values := range params.AdditionalForm {
+		switch k {
+		case "grant_type", "subject_token", "subject_token_type", "actor_token", "actor_token_type", "requested_token_type", "scope", "audience", "client_id", "client_secret", "client_assertion", "client_assertion_type", "client_x509", "client_x509_chain", "application_federated_credential_name":
+			return nil, errors.NewClientError(constants.InvalidParameter, "additional form contains a reserved parameter", nil)
+		}
+		if _, exists := form[k]; exists {
+			return nil, errors.NewClientError(constants.InvalidParameter, "additional form conflicts with authentication", nil)
+		}
+		form[k] = append([]string(nil), values...)
 	}
-	setIfNotEmpty(form, constants.ParamRequestedTokenType, requestedTokenType)
-	setIfNotEmpty(form, constants.ParamScope, scope)
-	return u.postFormWithHeadersForTokenResponseWithContext(ctx, tokenEndpoint, form.Encode(), auth.Headers)
+	setIfNotEmpty(form, "audience", params.Audience)
+	form.Set(constants.ParamGrantType, constants.GrantTypeTokenExchange)
+	form.Set(constants.ParamSubjectToken, params.SubjectToken)
+	form.Set(constants.ParamSubjectTokenType, params.SubjectTokenType)
+	if params.ActorToken != "" {
+		form.Set(constants.ParamActorToken, params.ActorToken)
+		form.Set(constants.ParamActorTokenType, params.ActorTokenType)
+	}
+	setIfNotEmpty(form, constants.ParamRequestedTokenType, params.RequestedTokenType)
+	setIfNotEmpty(form, constants.ParamScope, params.Scope)
+	var response credential.IDaaSTokenResponse
+	err := u.postFormWithValidation(ctx, tokenEndpoint, form.Encode(), auth.Headers, &response, func(r *credential.IDaaSTokenResponse) error {
+		if strings.TrimSpace(r.IssuedTokenType) == "" {
+			return errors.NewCredentialError(constants.IssuedTokenTypeNotFound, "issued_token_type is required in a token exchange response", nil)
+		}
+		return r.Normalize(time.Time{}, time.Now())
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &response, nil
 }
 
 // GetDeviceCode 获取 Device Code
@@ -320,15 +327,7 @@ func (u *OAuth2TokenUtil) GetDeviceCode(
 	clientId string,
 	scope string,
 ) (*domain.DeviceCodeResponse, error) {
-	form := url.Values{}
-	form.Set(constants.ParamClientID, clientId)
-	setIfNotEmpty(form, constants.ParamScope, scope)
-
-	var deviceCodeResp domain.DeviceCodeResponse
-	if err := u.postFormForToken(deviceAuthorizationEndpoint, form.Encode(), &deviceCodeResp); err != nil {
-		return nil, err
-	}
-	return &deviceCodeResp, nil
+	return u.GetDeviceCodeWithContext(context.Background(), deviceAuthorizationEndpoint, clientId, scope)
 }
 
 // GetTokenByDeviceCode 通过 Device Code 获取令牌
@@ -341,11 +340,7 @@ func (u *OAuth2TokenUtil) GetTokenByDeviceCode(
 	clientId string,
 	deviceCode string,
 ) (*credential.IDaaSTokenResponse, error) {
-	form := url.Values{}
-	form.Set(constants.ParamClientID, clientId)
-	form.Set(constants.ParamGrantType, constants.GrantTypeDeviceCode)
-	form.Set(constants.ParamDeviceCode, deviceCode)
-	return u.postFormForTokenResponse(tokenEndpoint, form.Encode())
+	return u.GetTokenByDeviceCodeWithContext(context.Background(), tokenEndpoint, clientId, deviceCode)
 }
 
 // RefreshToken 通过 refresh_token 获取新令牌（无 client_secret 简化版，仅 兼容入口）
@@ -354,11 +349,7 @@ func (u *OAuth2TokenUtil) RefreshToken(
 	clientId string,
 	refreshToken string,
 ) (*credential.IDaaSTokenResponse, error) {
-	form := url.Values{}
-	form.Set(constants.ParamGrantType, constants.GrantTypeRefreshToken)
-	form.Set(constants.ParamClientID, clientId)
-	form.Set(constants.ParamRefreshToken, refreshToken)
-	return u.postFormForTokenResponse(tokenEndpoint, form.Encode())
+	return u.RefreshTokenWithContext(context.Background(), tokenEndpoint, clientId, refreshToken)
 }
 
 func (u *OAuth2TokenUtil) GetTokenByClientCredentialsWithContext(

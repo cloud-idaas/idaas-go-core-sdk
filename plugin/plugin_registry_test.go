@@ -13,7 +13,7 @@ import (
 // provider.PluginCredentialProvider for testing.
 type mockPluginCredentialProvider struct {
 	name string
-	cred credential.IDaaSCredential
+	cred *credential.IDaaSTokenResponse
 	err  error
 }
 
@@ -21,7 +21,7 @@ func (m *mockPluginCredentialProvider) GetName() string {
 	return m.name
 }
 
-func (m *mockPluginCredentialProvider) GetIDaaSCredential(scope string) (credential.IDaaSCredential, error) {
+func (m *mockPluginCredentialProvider) GetIDaaSCredential(scope string) (*credential.IDaaSTokenResponse, error) {
 	if m.err != nil {
 		return nil, m.err
 	}
@@ -31,21 +31,9 @@ func (m *mockPluginCredentialProvider) GetIDaaSCredential(scope string) (credent
 func newMockPlugin(name string) *mockPluginCredentialProvider {
 	return &mockPluginCredentialProvider{
 		name: name,
-		cred: &mockCredentialForPlugin{accessToken: "fake-cred-" + name},
+		cred: &credential.IDaaSTokenResponse{AccessToken: "fake-cred-" + name, TokenType: "Bearer", ExpiresIn: 3600, Scope: "openid"},
 	}
 }
-
-// mockCredentialForPlugin is a minimal IDaaSCredential for plugin tests.
-type mockCredentialForPlugin struct {
-	accessToken string
-}
-
-func (m *mockCredentialForPlugin) GetAccessToken() string  { return m.accessToken }
-func (m *mockCredentialForPlugin) GetTokenType() string    { return "Bearer" }
-func (m *mockCredentialForPlugin) GetExpiresIn() int64     { return 3600 }
-func (m *mockCredentialForPlugin) GetScope() string        { return "openid" }
-func (m *mockCredentialForPlugin) GetRefreshToken() string { return "" }
-func (m *mockCredentialForPlugin) String() string          { return "mockCredentialForPlugin" }
 
 // ---------------------------------------------------------------------------
 // GetInstance tests

@@ -49,13 +49,14 @@ func (m *MockHttpClient) Post(url string, headers map[string]string, body interf
 func createSuccessTokenResponse(t *testing.T) *domain.HttpResponse {
 	t.Helper()
 	tokenResp := credential.IDaaSTokenResponse{
-		AccessToken:  "test_access_token",
-		TokenType:    "Bearer",
-		ExpiresIn:    3600,
-		Scope:        "read write",
-		RefreshToken: "test_refresh_token",
-		IdToken:      "test_id_token",
-		ReceivedAt:   time.Now(),
+		AccessToken:     "test_access_token",
+		TokenType:       "Bearer",
+		IssuedTokenType: "urn:ietf:params:oauth:token-type:access_token",
+		ExpiresIn:       3600,
+		Scope:           "read write",
+		RefreshToken:    "test_refresh_token",
+		IdToken:         "test_id_token",
+		ReceivedAt:      time.Now(),
 	}
 	body, err := json.Marshal(tokenResp)
 	if err != nil {

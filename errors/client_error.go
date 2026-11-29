@@ -46,9 +46,8 @@ func (e *ClientError) RequestId() string {
 //
 // 对应 Java 的 ClientException#setRequestId。
 //
-// ⚠️ 对于内嵌 ClientError 的 ConfigError / ConcurrentOperationError,
-// 本方法返回的是 *ClientError 而非外层类型,链式写法会丢类型;
-// 这两类都是本地错误、不带 requestId,正常不会用到。
+// ConfigError and ConcurrentOperationError provide their own methods to retain
+// the outer error type when chained.
 func (e *ClientError) WithRequestId(requestId string) *ClientError {
 	e.requestId = requestId
 	return e

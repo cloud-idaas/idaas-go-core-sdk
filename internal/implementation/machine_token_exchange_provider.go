@@ -2,11 +2,14 @@ package implementation
 
 import (
 	"context"
+	"net/url"
 	"strings"
+	"time"
 
 	"github.com/cloud-idaas/idaas-go-core-sdk/config"
 	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
 	"github.com/cloud-idaas/idaas-go-core-sdk/credential"
+	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
 	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
 	"github.com/cloud-idaas/idaas-go-core-sdk/http"
 	"github.com/cloud-idaas/idaas-go-core-sdk/oauth2"
@@ -26,7 +29,13 @@ type IDaaSMachineTokenExchangeCredentialProvider struct {
 	config     *config.IDaaSClientConfig
 	httpClient http.HttpClient
 	// scope 构造时绑定；req.Scope 为空时使用它 (与 machine provider 的 一致)。
-	scope string
+	scope         string
+	oidcSource    provider.OidcTokenProvider
+	pkcs7Source   provider.Pkcs7AttestedDocumentProvider
+	sourceTimeout time.Duration
+	baseCtx       context.Context
+	cancel        context.CancelFunc
+	ownedHTTP     bool
 }
 
 // NewIDaaSMachineTokenExchangeCredentialProvider 创建 IDaaSMachineTokenExchangeCredentialProvider。
@@ -67,9 +76,93 @@ func (p *IDaaSMachineTokenExchangeCredentialProvider) ExchangeTokenWithContext(
 		)
 	}
 
-	auth, err := buildClientAuthentication(ctx, p.config, p.httpClient)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if p.baseCtx != nil {
+		if err := p.baseCtx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	custom := p.config.AuthnConfiguration != nil && (p.config.AuthnConfiguration.AuthnMethod == enums.TokenAuthnMethodOidc && p.oidcSource != nil || p.config.AuthnConfiguration.AuthnMethod == enums.TokenAuthnMethodPkcs7 && p.pkcs7Source != nil)
+	budget := CredentialTimeout(p.config, custom, p.sourceTimeout)
+	if req.Authentication != nil {
+		budget = HTTPBudget(p.config) + time.Second
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	// Bind a single-use exchange to the owning provider's lifetime as well.
+	if p.baseCtx != nil {
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			select {
+			case <-p.baseCtx.Done():
+				cancel()
+			case <-done:
+			case <-requestCtx.Done():
+			}
+		}()
+	}
+	ctx = requestCtx
+	auth, err := p.exchangeAuthentication(ctx, req.Authentication, custom)
 	if err != nil {
 		return nil, err
+	}
+	params, err := exchangeParameters(req, p.scope)
+	if err != nil {
+		return nil, err
+	}
+
+	result, err := p.tokenUtil.TokenExchangeWithParametersWithContext(
+		ctx,
+		p.config.TokenEndpoint,
+		auth,
+		params,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if err := requestCtx.Err(); err != nil {
+		return nil, err
+	}
+	if p.baseCtx != nil {
+		if err := p.baseCtx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+// exchangeAuthentication resolves only the authentication material for this call.
+func (p *IDaaSMachineTokenExchangeCredentialProvider) exchangeAuthentication(ctx context.Context, explicit *oauth2.ClientAuthentication, custom bool) (oauth2.ClientAuthentication, error) {
+	if explicit != nil {
+		return *explicit, nil
+	}
+	if !custom {
+		return buildClientAuthentication(ctx, p.config, p.httpClient)
+	}
+	assertion, err := fetchCustomAssertion(ctx, p.config, p.oidcSource, p.pkcs7Source, p.sourceTimeout)
+	if err != nil {
+		return oauth2.ClientAuthentication{}, err
+	}
+	form := url.Values{"client_id": {p.config.ClientId}, "application_federated_credential_name": {p.config.AuthnConfiguration.ApplicationFederatedCredentialName}}
+	assertionType := constants.AssertionTypePkcs7Bearer
+	if p.config.AuthnConfiguration.AuthnMethod == enums.TokenAuthnMethodOidc {
+		assertionType = constants.AssertionTypeIdTokenBearer
+	}
+	form.Set("client_assertion_type", assertionType)
+	form.Set("client_assertion", assertion)
+	return oauth2.ClientAuthentication{Form: form}, nil
+}
+
+// exchangeParameters applies defaults without changing authentication or input.
+func exchangeParameters(req provider.TokenExchangeRequest, defaultScope string) (oauth2.TokenExchangeParameters, error) {
+	if req.ActorToken == "" && req.ActorTokenType != "" {
+		return oauth2.TokenExchangeParameters{}, errors.NewClientError(constants.InvalidParameter, "actor_token_type requires actor_token", nil)
 	}
 
 	// token type 默认值:urn:ietf:params:oauth:token-type:access_token
@@ -83,18 +176,41 @@ func (p *IDaaSMachineTokenExchangeCredentialProvider) ExchangeTokenWithContext(
 	}
 	scope := req.Scope
 	if scope == "" {
-		scope = p.scope
+		scope = defaultScope
 	}
 
-	return p.tokenUtil.TokenExchangeWithClientAuthWithContext(
-		ctx,
-		p.config.TokenEndpoint,
-		auth,
-		req.SubjectToken,
-		subjectTokenType,
-		req.ActorToken,
-		actorTokenType,
-		req.RequestedTokenType,
-		scope,
-	)
+	return oauth2.TokenExchangeParameters{
+		SubjectToken: req.SubjectToken, SubjectTokenType: subjectTokenType,
+		ActorToken: req.ActorToken, ActorTokenType: actorTokenType,
+		RequestedTokenType: req.RequestedTokenType, Scope: scope,
+		Audience: req.Audience, AdditionalForm: req.AdditionalForm,
+	}, nil
+}
+
+func (p *IDaaSMachineTokenExchangeCredentialProvider) WithCredentialSources(oidc provider.OidcTokenProvider, pkcs7 provider.Pkcs7AttestedDocumentProvider, timeout time.Duration) *IDaaSMachineTokenExchangeCredentialProvider {
+	p.oidcSource, p.pkcs7Source, p.sourceTimeout = oidc, pkcs7, timeout
+	return p
+}
+func (p *IDaaSMachineTokenExchangeCredentialProvider) WithLifecycleContext(ctx context.Context) *IDaaSMachineTokenExchangeCredentialProvider {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.baseCtx, p.cancel = context.WithCancel(ctx)
+	return p
+}
+func (p *IDaaSMachineTokenExchangeCredentialProvider) OwnHTTPClient() *IDaaSMachineTokenExchangeCredentialProvider {
+	p.ownedHTTP = true
+	return p
+}
+
+func (p *IDaaSMachineTokenExchangeCredentialProvider) Close() error {
+	if p.cancel != nil {
+		p.cancel()
+	}
+	if p.ownedHTTP {
+		if closer, ok := p.httpClient.(http.ResourceCloser); ok {
+			closer.CloseIdleConnections()
+		}
+	}
+	return nil
 }

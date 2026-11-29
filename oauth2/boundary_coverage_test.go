@@ -25,13 +25,13 @@ func TestBoundary_T14_ValidateLocalToken_InvalidToken(t *testing.T) {
 	}{
 		{
 			name:        "200 响应 access_token 为空",
-			body:        `{"access_token":"","token_type":"Bearer","expires_in":3600}`,
+			body:        `{"issued_token_type":"urn:ietf:params:oauth:token-type:access_token","access_token":"","token_type":"Bearer","expires_in":3600}`,
 			wantCode:    constants.AccessTokenNotFound,
 			wantMsgPart: "access_token",
 		},
 		{
 			name:        "200 响应 token_type 非 Bearer",
-			body:        `{"access_token":"abc","token_type":"MAC","expires_in":3600}`,
+			body:        `{"issued_token_type":"urn:ietf:params:oauth:token-type:access_token","access_token":"abc","token_type":"MAC","expires_in":3600}`,
 			wantCode:    constants.InvalidTokenType,
 			wantMsgPart: "Bearer",
 		},

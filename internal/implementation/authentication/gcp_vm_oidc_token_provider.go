@@ -13,7 +13,6 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
 	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
 	"github.com/cloud-idaas/idaas-go-core-sdk/http"
-	"github.com/cloud-idaas/idaas-go-core-sdk/util"
 )
 
 // GcpVmOidcTokenProvider Google Cloud VM OIDC Token 提供者
@@ -87,16 +86,15 @@ func (p *GcpVmOidcTokenProvider) GetOidcTokenWithContext(ctx context.Context) (s
 	if err != nil {
 		return "", errors.NewCredentialError(
 			constants.GcpVmIdentityTokenFetchFailed,
-			fmt.Sprintf("Failed to fetch GCP VM identity token: %s", err.Error()),
+			"Failed to fetch GCP VM identity token",
 			err,
 		)
 	}
 	if !resp.IsSuccess() {
-		return "", errors.NewHttpError(
+		return "", metadataResponseError(
 			constants.ClientError,
-			fmt.Sprintf("Failed to fetch GCP VM identity token (HTTP %d): %s", resp.StatusCode, util.TruncateForError(resp.Body, 512)),
-			resp.StatusCode,
-			nil,
+			"Failed to fetch GCP VM identity token",
+			resp,
 		)
 	}
 

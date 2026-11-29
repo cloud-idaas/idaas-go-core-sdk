@@ -22,6 +22,6 @@ type IDaaSCredential interface {
 	//
 	// 实现 Stringer 是为了兜底：调用方一旦用 %v / %s / fmt.Println 打印
 	// 整个凭证对象，输出的是脱敏文本而非明文 token。明文 access_token /
-	// refresh_token 一律不出现，只保留前缀 + 长度 + SHA256 前 8 位。
+	// refresh_token 一律不出现，仅保留字节长度。
 	String() string
 }

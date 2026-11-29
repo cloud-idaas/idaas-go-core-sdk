@@ -25,7 +25,13 @@ func SplitScope(scope string) []string {
 	}
 	parts := strings.Fields(trimmed)
 	sort.Strings(parts)
-	return parts
+	unique := parts[:0]
+	for _, part := range parts {
+		if len(unique) == 0 || unique[len(unique)-1] != part {
+			unique = append(unique, part)
+		}
+	}
+	return unique
 }
 
 // CanonicalizeScope 返回 scope 的规范化字符串（排序 + 单空格连接）。

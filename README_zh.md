@@ -3,355 +3,252 @@
 [![Go Version](https://img.shields.io/badge/go-1.18%2B-blue)](https://go.dev/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 
-IDaaS（身份即服务）M2M 产品的 Go SDK，为开发者提供便捷的机器对机器认证能力。
+用于 IDaaS 机器身份认证、Device Code 人类登录和 RFC 8693 令牌交换的 Go SDK。
+支持 Client Secret、私钥、Private CA、OIDC、PKCS7 和凭证插件。
 
 [English](README.md)
 
-## 功能特性
+## 核心概念
 
-- **多种认证方式**：支持 Client Secret、JWT 私钥、Private CA 证书、OIDC 联邦、PKCS7 认证文档、自定义插件等多种 M2M 认证方式
-- **插件扩展**：支持自定义凭证提供器，满足特殊场景需求
-- **智能缓存机制**：内置凭证缓存策略，支持预取和过期值处理，减少不必要的网络请求
-- **灵活配置**：支持配置文件、环境变量和编程式配置
-- **令牌交换（RFC 8693）**：支持令牌交换以获取不同 scope 或 audience 的访问令牌，适用于令牌降权和服务间调用场景
+| 名词 | 含义 |
+| --- | --- |
+| 机器身份（M2M）／`CLIENT` | 应用或工作负载以自身身份认证，无需用户参与；客户端密钥、云实例身份等用于证明该身份 |
+| 人类身份／`HUMAN` | 用户通过浏览器授权；本 SDK 使用 Device Code 流程完成登录 |
+| 凭证提供者（Provider）／凭证（Credential） | 提供者负责获取、缓存和刷新；一次获取返回的凭证包含令牌及有效期等信息 |
+| Access Token／Refresh Token | 前者用于访问受保护 API；后者用于向授权服务申请新令牌，不直接用于业务 API，也并非所有流程都会下发 |
+| scope、audience、permission | scope 是请求的授权范围；audience 标识目标 API／资源，permission 标识在该资源上的权限，格式见下文 |
+| 联邦凭证 | IDaaS 应用中登记的外部身份信任规则；`applicationFederatedCredentialName` 引用其名称，不是令牌或密钥内容 |
+| OIDC | OpenID Connect；这里使用外部身份源签发的身份令牌向 IDaaS 认证 |
+| PKCS7／PCA | PKCS7 方式使用带签名的云实例身份文档；PCA（Private CA）方式使用私有 CA 签发的证书及其配对私钥 |
 
 ## 环境要求
 
-- Go 1.18 或以上版本（需要泛型支持）
+Go 1.18 及以上。仓库样例和可选 slog 适配器需要 Go 1.21。
 
 ## 安装 Go SDK
 
-通过 `go get` 添加依赖：
+在你自己的 Go 模块目录中执行：
 
-```bash
+```sh
 go get github.com/cloud-idaas/idaas-go-core-sdk
 ```
 
-## 快速开始(5 分钟)
+将示例加入该模块后，先运行 `go mod tidy` 补齐导入包的依赖与校验项，再编译或运行。
+生产环境应固定已发布版本。Beta API 变更见[迁移说明](docs/core-parity-migration.md)。
 
-最快路径:一个配置文件 + 三行代码。
+## 快速开始
 
-1. **创建配置文件** `config.json`(机器身份,client-secret 认证):
+1. 创建 `config.json`。以下值为占位示例，实例端点和应用 ID 使用 IDaaS 实际配置，scope 使用该应用已获授权的资源权限：
 
 ```json
 {
-  "idaasInstanceId": "idaas-cn-xxx",
-  "identityType": "CLIENT",
-  "authnMethod": "CLIENT_SECRET",
-  "clientId": "your-client-id",
-  "clientSecretEnvVarName": "CLOUD_IDAAS_CLIENT_SECRET",
+  "idaasInstanceId": "idaas_example",
+  "clientId": "app_example",
+  "issuer": "https://idaas.example.com/oauth2",
   "tokenEndpoint": "https://idaas.example.com/oauth2/token",
-  "scope": "openid"
+  "scope": "api.example.com|read:file",
+  "authnConfiguration": {
+    "identityType": "CLIENT",
+    "authnMethod": "client_secret_post",
+    "clientSecretEnvVarName": "IDAAS_CLIENT_SECRET"
+  }
 }
 ```
 
-把密钥以环境变量形式导出(不要硬编码进文件):
+`clientSecretEnvVarName` 填写环境变量的名称；示例中的 `IDAAS_CLIENT_SECRET` 不是密钥本身。
+`api.example.com|read:file` 表示请求 `api.example.com` 资源的 `read:file` 权限。
 
-```bash
-export CLOUD_IDAAS_CLIENT_SECRET="your-client-secret"
+2. 通过该环境变量提供密钥；实际部署应由密钥管理系统或运行环境注入：
+
+```sh
+export IDAAS_CLIENT_SECRET='your-client-secret'
 ```
 
-2. **指向配置文件并初始化**:
+3. 初始化 SDK 并获取凭证：
 
 ```go
 package main
 
 import (
     "fmt"
+
     "github.com/cloud-idaas/idaas-go-core-sdk/factory"
 )
 
 func main() {
-    // 加载 config.json、校验、预取默认 scope 的 token
-    // (容错:预取失败只记 WARN,不阻塞启动)。
     if err := factory.Init("config.json"); err != nil {
-        panic(err)
+        panic("IDaaS initialization failed")
     }
-
-    provider, err := factory.GetIDaaSCredentialProvider()
+    credentialProvider, err := factory.GetIDaaSCredentialProvider()
     if err != nil {
-        panic(err)
+        panic("IDaaS credential provider unavailable")
     }
-    cred, err := provider.GetCredential()
+    credential, err := credentialProvider.GetCredential()
     if err != nil {
-        panic(err)
+        panic("IDaaS credential acquisition failed")
     }
-    fmt.Println("Access Token:", cred.GetAccessToken())
+    fmt.Printf("Credential acquired; expires_in=%d seconds\n", credential.GetExpiresIn())
 }
 ```
 
-这样就行了 —— SDK 自动完成令牌的缓存、预取与刷新。全部字段见[配置文件说明](#配置文件说明),完整 API 见[代码集成](#代码集成)。
-
-> **人类(device-code)登录?** 设 `identityType: "HUMAN"` + `authnMethod: "OIDC"` + `deviceAuthorizationEndpoint`。SDK 默认把验证 URL 与 user_code 打印到 stdout;服务端集成用 `factory.GetInstance().WithUserCodeHandler(...)` 覆盖。
+`credentialProvider` 是可复用的提供者，`credential` 是本次获取的凭证。
+业务请求通过 `credential.GetAccessToken()` 取得令牌，按目标 API 的认证要求传递，不要打印令牌。
+示例只输出 `expires_in`（凭证中保存的有效时长字段，单位为秒，不是实时倒计时）；
+每次业务请求应向提供者取凭证，避免长期保存令牌字符串。
+机器身份初始化会同步获取首枚有效 Token，后续由 SDK 缓存、预取和刷新；初始化失败可以重试。
+初始化一次后跨请求复用提供者，程序退出或更换配置时调用 `factory.Reset()` 清理。
 
 ## 指定配置文件
 
-配置文件的默认路径：`~/.cloud_idaas/client-config.json`。如未明确指定，则默认从该路径下获取配置文件。
+配置按以下优先级加载：
 
-配置加载优先级（从高到低）：
-1. 显式文件路径（作为参数传入）
-2. 环境变量 `CLOUD_IDAAS_CONFIG_PATH`
-3. 默认路径 `~/.cloud_idaas/client-config.json`
+1. `factory.Init(path)` 显式路径。
+2. `CLOUD_IDAAS_CONFIG_PATH`。
+3. `~/.cloud_idaas/client-config.json`。
 
-> **注意**：独立环境变量（`CLOUD_IDAAS_CLIENT_ID`、`CLOUD_IDAAS_TOKEN_ENDPOINT` 等）不在默认优先级链中。如需从环境变量加载配置，请显式调用 `config.NewConfigReader().LoadFromEnv()`。
-
-### 环境变量配置示例
-
-```bash
-export CLOUD_IDAAS_CONFIG_PATH=/path/to/your/config.json
-```
+从独立环境变量加载配置时，显式调用 `config.NewConfigReader().LoadFromEnv()`。
+对象配置使用 `factory.InitWithConfig(cfg)`。
+重复初始化为空操作；更换配置前先调用 `factory.Reset()`。
 
 ## 配置文件说明
 
-配置文件示例如下：
+| 字段 | 要求 |
+| --- | --- |
+| `idaasInstanceId`、`clientId` | 必填，实例和应用 ID |
+| `issuer`、`tokenEndpoint` | 必填，实例端点，使用 HTTPS |
+| `scope` | 必填，空格分隔的 `audience\|permission`，仅支持一个 audience；`audience\|.all` 请求该 client 在此 audience 下已获授权的全部权限 |
+| `authnConfiguration` | 必填，`identityType` 默认为 `CLIENT` |
+| `deviceAuthorizationEndpoint` | `HUMAN` 必填 |
+| `openApiEndpoint` | 仅调用 EIAM OpenAPI 的插件需要 |
+| `developerApiEndpoint` | 可选，Developer API 端点 |
+| `httpConfiguration` | 可选，`connectTimeout`/`readTimeout` 单位为毫秒，默认 5000/10000，范围 2000–60000；缺省或零值使用默认值 |
+| `failureMode` | 等待共享刷新失败时，默认 `LENIENT` 可回退仍有效的令牌，`STRICT` 返回失败；两者都不交付过期令牌 |
+| `allowInsecureEndpoint` | 默认 `false`，开启后允许显式 HTTP 端点 |
+| `httpConfiguration.unsafeIgnoreSslCert` | 默认 `false`，开启后跳过证书校验 |
 
-```json
-{
-    "clientId": "app_xxx",
-    "idaasInstanceId": "idaas_xxx",
-    "issuer": "https://xxx/api/v2/iauths_system/oauth2",
-    "tokenEndpoint": "https://xxx/api/v2/iauths_system/oauth2/token",
-    "scope": "api.example.com|read:file",
-    "authnConfiguration": {
-        "authnMethod": "CLIENT_SECRET_POST",
-        "identityType": "CLIENT",
-        "clientSecretEnvVarName": "IDAAS_CLIENT_SECRET"
-    },
-    "httpConfiguration": {
-        "connectTimeout": 5000,
-        "readTimeout": 10000
-    }
-}
-```
+`issuer` 是 IDaaS 的令牌发行者地址；`tokenEndpoint` 是执行 OAuth 令牌请求的地址，应使用实例提供的实际值。
+同一个 scope 可以请求多项权限，例如 `api.example.com|read:file api.example.com|write:file`；
+两项的 audience 相同。`.all` 只覆盖应用已获授权的权限，不会额外授予权限。
 
-### 参数说明
-
-| 字段名 | 备注 |
-|--------|------|
-| clientId | 必填，IDaaS 应用的应用 ID，可在对应 IDaaS 应用中查看。 |
-| idaasInstanceId | 必填，IDaaS EIAM 的实例 ID。 |
-| issuer | 必填，IDaaS EIAM 实例的 Issuer 端点，可在 IDaaS EIAM 实例下的任意 M2M 应用中查看。 |
-| tokenEndpoint | 必填，IDaaS EIAM 实例的令牌端点，可在 IDaaS EIAM 实例下的任意 M2M 应用中查看。 |
-| scope | 必填，指定要访问的 M2M 服务端应用的受众标识和权限标识，格式为 `受众标识\|权限标识`。 |
-| deviceAuthorizationEndpoint | 可选，Device Code 登录端点。仅 `identityType=HUMAN` 时必填，用于发起设备授权请求。 |
-| developerApiEndpoint | 可选，Developer API 端点。用于调用 IDaaS Developer API。 |
-| openApiEndpoint | 可选，OpenAPI 端点。`PLUGIN` 认证方式必填（插件通过此端点调用 EIAM OpenAPI `GenerateOauthToken`）。 |
-| allowInsecureEndpoint | 可选，默认 `false`。逃生门：允许使用 `http://` 端点。生产环境必须保持 `false`，启用后会在每次初始化时记录 WARN 日志。 |
-| authnConfiguration | 认证配置：<br>- authnMethod：`identityType=CLIENT` 时必填（`HUMAN` 无需设置），认证方式。不同认证方式所需的字段不同，详细对应关系参见 **authnMethod 字段值和 authnConfiguration 字段对应关系**。<br>- identityType：可选，默认值为 `CLIENT`，目前支持 `CLIENT` 和 `HUMAN`。<br>- clientDeployEnvironment：可选，**仅** `PKCS7` / `OIDC` 认证方式使用。取值：`ALIBABA_CLOUD_ECS`（PKCS7）、`KUBERNETES`（OIDC）、`COMPUTER`（OIDC 本地开发模式，需配合 `oidcTokenFilePath`）。<br>- humanAuthenticateClientId：可选，仅 `identityType=HUMAN` 时使用，默认值为 `iap_developer`。<br><br>**大小写说明**：`authnMethod`、`identityType`、`clientDeployEnvironment` 配置值大小写不敏感（SDK 内部归一化：`authnMethod` → 小写、`identityType` / `clientDeployEnvironment` → 大写），示例统一使用大写以与阿里云官方文档保持一致。 |
-| httpConfiguration | HTTP 协议相关配置，包含 3 个字段（单位为毫秒）：<br>- connectTimeout：可选，客户端与服务端建立连接的最大等待时间，默认为 5000。<br>- readTimeout：可选，连接建立后，客户端等待服务端返回数据的最大等待时间，默认为 10000。<br>- unsafeIgnoreSslCert：可选，默认 `false`。设为 `true` 时禁用 SSL 证书校验，**仅限本地联调使用**，生产环境必须保持 `false`。 |
+生产环境保持两项不安全选项关闭。裸主机名会补全为 HTTPS。
+认证方式、身份类型和部署环境枚举值不区分大小写。
 
 ### authnMethod 字段值和 authnConfiguration 字段对应关系
 
-| authnMethod | 需要的 authnConfiguration 字段 | authnConfiguration 字段说明 | Sample |
-|--------------|-------------------------------|-----------------------------|--------|
-| client_secret_basic | clientSecretEnvVarName | M2M 客户端 Client Secret 的环境变量名（通过 HTTP Basic Auth 头发送）。 | `samples/obtain-token/` |
-| client_secret_post | clientSecretEnvVarName | M2M 客户端 Client Secret 的环境变量名（通过 form body 字段发送）。 | `samples/obtain-token/` |
-| client_secret_jwt | clientSecretEnvVarName | M2M 客户端 Client Secret 的环境变量名（SDK 用 secret 做 HS256 签名生成 JWT 客户端断言）。 | `samples/obtain-token/` |
-| private_key_jwt | privateKeyEnvVarName | M2M 客户端 Private Key（PEM）的环境变量名（SDK 用私钥做 RS256/ES256 签名生成 JWT 客户端断言）。 | `samples/obtain-token/` |
-| pca | privateKeyEnvVarName、clientX509Certificate、x509CertChains、applicationFederatedCredentialName | Private CA 证书认证：PEM 私钥（签 JWT）+ 终端证书 + 中间证书链 + 联邦凭证名。 | `samples/obtain-token/` |
-| pkcs7 | applicationFederatedCredentialName、clientDeployEnvironment | PKCS#7 联邦认证，配合 `clientDeployEnvironment=ALIBABA_CLOUD_ECS`，SDK 自动从 ECS IMDS 获取 attested document。 | `samples/obtain-token/` |
-| oidc | applicationFederatedCredentialName、clientDeployEnvironment | OIDC 联邦认证，配合 `clientDeployEnvironment=KUBERNETES`，SDK 自动读取 K8s SA Token。`COMPUTER`（本地开发）需额外配置 `oidcTokenFilePath` / `oidcTokenFilePathEnvVarName`。 | `samples/obtain-token/` |
-| plugin | pluginName | 自定义凭证提供器插件名，必须在 PluginRegistry 中注册（如 `import _` 匿名导入）。 | [alibabacloud 插件](https://github.com/cloud-idaas/idaas-go-core-alibabacloud-authentication-plugin) |
-| （identityType=HUMAN） | humanAuthenticateClientId | Device Code 人类登录。不设 `authnMethod`，设 `identityType=HUMAN` + `humanAuthenticateClientId`（默认 `iap_developer`），并在顶层配置 `deviceAuthorizationEndpoint`。 | `samples/device-code/` |
+下列字段均位于 `authnConfiguration`。
 
-> Refresh Token 续期与 Token Exchange（RFC 8693）不是 authnMethod，分别见 `samples/refresh-token/` 与 `samples/token-exchange/`。
+| `authnMethod` | 必填字段／凭据来源 |
+| --- | --- |
+| `client_secret_basic` / `client_secret_post` / `client_secret_jwt` | `clientSecretEnvVarName`；分别使用 HTTP Basic、表单密钥或 HS256 断言 |
+| `private_key_jwt` | `privateKeyEnvVarName`；RSA PEM 私钥，RS256 |
+| `pca` | `privateKeyEnvVarName`、`applicationFederatedCredentialName`、`clientX509Certificate`、`x509CertChains`；叶子证书和 1–5 张中间 CA 证书；支持 RSA、P-256/P-384/P-521 |
+| `pkcs7` | `applicationFederatedCredentialName`，以及 `clientDeployEnvironment=ALIBABA_CLOUD_ECS` 或 `AWS_EC2`；使用实例身份 |
+| `oidc` | `applicationFederatedCredentialName`、`clientDeployEnvironment`；支持 `KUBERNETES`、`COMPUTER`、`AZURE_VM`、`GOOGLE_VM` |
+| `plugin` | `pluginName`，必须与已注册插件的 `GetName()` 一致 |
 
-## 配置参数示例
-
-所有认证方式共享[配置文件说明](#配置文件说明)中的顶层结构，仅 `authnConfiguration` 块不同——各方法所需字段见 [authnMethod 字段对应关系](#authnmethod-字段值和-authnconfiguration-字段对应关系)表。下列两种方式有额外的顶层字段，故单独给出完整示例。
+PEM 是带有 `BEGIN ...`／`END ...` 标记的文本编码。私钥环境变量支持 PEM 原文或私钥文件路径。
+PCA 的叶子证书是代表应用的证书；中间 CA 证书用于把它连接到 IDaaS 已信任的根 CA，不能用根证书替代叶子证书。
+Kubernetes OIDC 默认读取挂载的 ServiceAccount Token，也可显式配置文件来源；
+`COMPUTER` 必须设置 `oidcTokenFilePath` 或 `oidcTokenFilePathEnvVarName`。
+云环境配置及自定义凭据源见[配置与迁移说明](docs/core-parity-migration.md)。
 
 ### 人类 Device Code 登录配置示例
 
-适用于 CLI / 受限输入设备的人类用户登录场景。
+保留公共顶层字段并增加 `deviceAuthorizationEndpoint`，将 `authnConfiguration` 替换为：
 
 ```json
 {
-    "clientId": "app_xxx",
-    "idaasInstanceId": "idaas_xxx",
-    "issuer": "https://xxx/api/v2/iauths_system/oauth2",
-    "tokenEndpoint": "https://xxx/api/v2/iauths_system/oauth2/token",
-    "deviceAuthorizationEndpoint": "https://xxx/api/v2/iauths_system/oauth2/device_authorization",
-    "scope": "api.example.com|read:file",
-    "authnConfiguration": {
-        "identityType": "HUMAN",
-        "humanAuthenticateClientId": "iap_developer"
-    }
+  "identityType": "HUMAN",
+  "humanAuthenticateClientId": "iap_developer"
 }
 ```
 
+Device Code 用于当前程序不直接接收浏览器登录回调的场景：程序取得验证 URI 和短期用户码，
+用户在浏览器输入用户码并授权，SDK 轮询授权结果。`humanAuthenticateClientId` 指向用于人类登录的客户端；
+示例值 `iap_developer` 需要替换或确认与实际配置一致。
+
+省略 `authnMethod`，首次获取凭证时开始登录。
+默认回调把验证 URI 和用户码显示到 stdout。
+服务端集成必须在初始化前设置 `factory.GetInstance().WithUserCodeHandler(...)`。
+从旧的未绑定 HUMAN 磁盘缓存升级时，需要重新授权一次。
+
 ### 插件配置示例
 
-`plugin` 认证方式将凭证获取完全委托给外部插件，SDK 不发起任何 HTTP 请求——一切由插件处理。
-
-**第 1 步**：安装插件模块（如阿里云插件）：
-
-```bash
-go get github.com/cloud-idaas/idaas-go-core-alibabacloud-authentication-plugin
-```
-
-**第 2 步**：在 `main` 包中匿名导入以触发自动注册：
+初始化前安装并注册插件。官方阿里云插件通过匿名导入注册：
 
 ```go
 import _ "github.com/cloud-idaas/idaas-go-core-alibabacloud-authentication-plugin"
 ```
 
-**第 3 步**：配置文件：
-
-```json
-{
-    "clientId": "app_xxx",
-    "idaasInstanceId": "idaas_xxx",
-    "issuer": "https://xxx/api/v2/iauths_system/oauth2",
-    "tokenEndpoint": "https://xxx/api/v2/iauths_system/oauth2/token",
-    "scope": "api.example.com|read:file",
-    "openApiEndpoint": "eiam.cn-hangzhou.aliyuncs.com",
-    "authnConfiguration": {
-        "authnMethod": "PLUGIN",
-        "identityType": "CLIENT",
-        "pluginName": "alibabacloudPluginCredentialProvider"
-    }
-}
-```
-
-> `pluginName` 须与插件的 `PluginCredentialProvider.GetName()` 一致；`openApiEndpoint` 必填（插件通过它调用 EIAM OpenAPI `GenerateOauthToken`）；阿里云 AK/SK 通过默认凭证链自动加载（环境变量 > ECS 元数据 > `~/.aliyun/config.json`）。
-
-更多场景细节与各 sample 的运行方式，请参考 [samples/README.md](samples/README.md)。
-
-## 代码集成
-
-### SDK 初始化
-
-读取用户在环境准备阶段指定的配置文件，完成 IDaaS 配置的初始化。
-
-```go
-package main
-
-import (
-    "fmt"
-    "github.com/cloud-idaas/idaas-go-core-sdk/factory"
-)
-
-func main() {
-    // 初始化工厂(自动加载配置、校验、预热 token)
-    err := factory.Init()
-    if err != nil {
-        panic(err)
-    }
-
-    // 获取凭证提供者
-    provider, err := factory.GetIDaaSCredentialProvider()
-    if err != nil {
-        panic(err)
-    }
-
-    // 获取访问令牌
-    cred, err := provider.GetCredential()
-    if err != nil {
-        panic(err)
-    }
-
-    fmt.Println("Access Token:", cred.GetAccessToken())
-}
-```
-
-> **重要提示**：
-> - `factory.Init()` 必须先于任何 `GetIDaaSCredentialProvider` 调用完成；它是幂等的（再次调用为空操作，如需用新配置重新初始化请先调用 `factory.Reset()`）。配置校验（Defaulting → Normalize → Validate）对缺失/非法配置直接快速失败。
-> - 初始化末尾会对配置 scope 的 Access Token 做**容错预热**：失败时仅记录 WARN 日志，**不阻断启动**，避免启动期网络抖动导致进程无法启动；首次 `GetCredential()` 时会重新触发刷新。
-
-### 获取 Access Token
-
-初始化后调用 `provider.GetCredential()` 即可（命中缓存不发起 HTTP 请求）。完整调用序列见 [SDK 初始化](#sdk-初始化)；Access Token 为 Bearer 类型，通过 `cred.GetAccessToken()` 获取。
+设置 `authnMethod=PLUGIN`、`pluginName=alibabacloudPluginCredentialProvider`。
+该插件还需要顶层 `openApiEndpoint`，并通过自身凭据链获取阿里云凭证。
+通用插件不要求 OpenAPI 端点。插件版本须与 Core 返回值契约匹配，见[插件迁移](docs/core-parity-migration.md#compatibility)。
 
 ## 令牌交换
 
-令牌交换（RFC 8693）允许您将主体令牌交换为具有不同范围或受众的新访问令牌。这对于令牌降级和服务间访问场景非常有用。
-
-### 基本令牌交换
-
-假设 factory 已初始化（见 [SDK 初始化](#sdk-初始化)）：
+令牌交换以已有令牌换取另一枚令牌；是否允许交换及最终权限由服务端策略决定。
+初始化工厂后，在程序中导入 `fmt`、`os` 和 `github.com/cloud-idaas/idaas-go-core-sdk/provider`，
+通过运行环境设置 `IDAAS_SUBJECT_TOKEN`，再调用：
 
 ```go
-subjectToken := "your_subject_token_here"
-
-// 获取令牌交换提供者（factory 内部从环境变量读取 client_secret）
 tokenExchangeProvider, err := factory.GetIDaaSTokenExchangeCredentialProvider()
 if err != nil {
-    panic(err)
+    panic("IDaaS exchange provider unavailable")
 }
-
-// 执行令牌交换
-cred, err := tokenExchangeProvider.ExchangeToken(provider.TokenExchangeRequest{
+subjectToken := os.Getenv("IDAAS_SUBJECT_TOKEN")
+if subjectToken == "" {
+    panic("IDAAS_SUBJECT_TOKEN is required")
+}
+exchangedCredential, err := tokenExchangeProvider.ExchangeToken(provider.TokenExchangeRequest{
     SubjectToken: subjectToken,
 })
 if err != nil {
-    panic(err)
+    panic("IDaaS token exchange failed")
 }
-
-fmt.Println("Exchanged Access Token:", cred.GetAccessToken())
+fmt.Printf("Exchange succeeded; expires_in=%d seconds\n", exchangedCredential.GetExpiresIn())
 ```
 
-### 令牌交换参数
+`subjectToken` 是待交换的原始令牌，`tokenExchangeProvider` 负责执行交换，
+`exchangedCredential` 是交换后的凭证，可通过 `exchangedCredential.GetAccessToken()` 供目标 API 使用。
+委托场景中的 actor 是代表 subject 执行操作的另一身份，用 `ActorToken` 及其类型声明。
 
-| 参数 | 类型 | 必填 | 描述 |
-|-----------|------|----------|-------------|
-| SubjectToken | string | 是 | 要交换的令牌 |
-| SubjectTokenType | string | 否 | 令牌类型 URI(默认 `urn:ietf:params:oauth:token-type:access_token`) |
-| ActorToken | string | 否 | 用于委托授权的 Actor 令牌(可选) |
-| ActorTokenType | string | 否 | Actor 令牌类型 URI |
-| RequestedTokenType | string | 否 | 期望返回的令牌类型 |
-| Scope | string | 否 | 请求的授权范围 |
+`SubjectToken` 必填。可选字段为 `SubjectTokenType`、`ActorToken`、`ActorTokenType`、
+`RequestedTokenType`、`Scope`、`Audience`、`Authentication`、`AdditionalForm`。
+subject 类型默认为 Access Token；scope 缺省时使用提供者的默认值。
 
-### 使用场景
+不需要机器身份预热时，使用 `factory.NewTokenExchangeProvider(cfg, client)` 创建独立交换提供者，
+结束后调用 `Close()`。委托交换须显式指定 actor 类型，见[认证与交换说明](docs/core-parity-migration.md#authentication-and-exchange)。
 
-1. **令牌降级**：将具有较宽权限的令牌交换为具有有限范围的令牌
-2. **服务间访问**：在服务之间传递相同的用户身份以获取所需的访问令牌
+## 故障排查（错误码参考）
 
-## 集成测试
+| 错误码／现象 | 检查项 |
+| --- | --- |
+| `*NotFound`、`LoadConfigFileFailed` | 必填配置、文件路径和凭据环境变量 |
+| `InvalidScope`、`MultipleAudienceNotSupported` | scope 格式及单 audience 约束 |
+| `UnsupportedAuthenticationMethod` / `UnsupportedClientDeployEnvironment` | 上表支持的认证方式和部署环境 |
+| `DnsLookupFailed`、`ConnectTimeOut`、`ReadTimeOut` | DNS、路由、端点和超时配置 |
+| `TlsHandshakeFailed` | CA 链、主机名和系统时钟 |
+| `invalid_client_credential` / OAuth 拒绝 | 应用认证方式、凭据和联邦信任配置 |
+| `InvalidExpiresIn`、`InvalidExpiresAt`、`InvalidTokenType` | 令牌响应字段 |
+| `ClientRequestCanceled` | 调用方取消或超时，可用 `errors.Is` 区分 |
+| `CachedRefreshInBackoff` | 上次刷新失败及重试退避窗口 |
 
-`integration/` 目录下提供向真实 IDaaS Endpoint 请求令牌的端到端测试，覆盖每种 `authnMethod`。整个包由构建标签 `integration` 门控，不带标签时 `go test ./...`（含 CI）不会发起真实请求。运行细节与所需凭证见 [integration/README](integration/README.md)。
+使用 `errors.As` 获取错误类型，通过 `ErrorCode()` 判断分类。
+原始响应、完整描述、解包后的原因、令牌 getter 和 JSON 序列化结果可能含凭据，不要记录到日志。
+详见[错误诊断说明](docs/core-parity-migration.md#error-diagnostics)。
 
-## 故障排查(错误码参考)
+## 文档导航
 
-SDK 每个错误都带 `ErrorCode()`(用 `errors.As` 匹配 `interface{ ErrorCode() string }` 契约)。下表把每个码映射到原因与处置动作。
-
-### 配置 / 启动(`Initialize` 快速失败)
-
-| 错误码 | 原因 | 处置 |
-| --- | --- | --- |
-| `IDaaSCredentialProviderFactoryNotInit` | 未调 `factory.Init` 或 `Reset` 清空了单例 | 在任何 `GetIDaaSCredentialProvider` 之前调 `factory.Init` / `InitWithConfig` |
-| `ClientConfigurationNotFound` | `InitWithConfig` 收到 `nil` 配置 | 传非 nil 的 `*config.IDaaSClientConfig` |
-| `IDaaSInstanceIdNotFound` / `ClientIdNotFound` / `TokenEndpointNotFound` / `DeviceAuthorizationEndpointNotFound` / `AuthnConfigurationNotFound` | 必填配置字段缺失 | 在 `config.json` 中补齐 |
-| `InvalidEndpointScheme` / `InvalidEndpointFormat` | `tokenEndpoint` / `issuerEndpoint` 非 `https://` 或非合法绝对 URL | 用 `https://` 绝对 URL;裸 host 会自动补全为 `https://` |
-| `InsecureTLSDisallowed`(Experimental) | 启用了 `WithTLSEnforcement()` 且 `unsafeIgnoreSslCert=true` | 生产环境移除 `unsafeIgnoreSslCert`,或测试/mock server 场景去掉 `WithTLSEnforcement()` |
-| `LoadConfigFileFailed` | `config.json` 不可读或非法 JSON | 检查路径、权限、JSON 语法 |
-| `InvalidScope` / `MultipleAudienceNotSupported` / `InvalidStaleValueBehavior` / `UnsupportedIdentityType` / `UnsupportedAuthenticationMethod` | 不支持的枚举值 | 用支持的值(见[参数说明](#参数说明)) |
-| `*EnvVarNameNotFound` / `*NotFound` / `PrivateKeyInvalid` | 凭证材料缺失/非法 | 把命名的环境变量设为合法值;私钥须为合法 PEM/PKCS#8 |
-
-### 运行时(HTTP / token / 缓存)
-
-| 错误码 | 原因 | 处置 |
-| --- | --- | --- |
-| `ConnectTimeOut` / `ReadTimeOut` | 网络超时 | 检查到 `tokenEndpoint` 的连通性;合理时调高 `httpConfiguration.connectTimeout`/`readTimeout` |
-| `DnsLookupFailed` | DNS 不可解析 | 检查 VPC DNS / hosts |
-| `TlsHandshakeFailed` | TLS / 证书校验失败 | 检查 CA 链、端点证书、时钟偏移 |
-| `ConnectionReset` / `ResponseTruncated` | TCP RST / 提前 EOF | 重试;持续则查 LB / 代理 |
-| `ResponseTooLarge` | 响应超客户端硬上限 | 疑似恶意/故障 IdP;抓取并上报 |
-| `InvalidURL` | 请求 URL 不可解析 | 配置或 base URL 问题 |
-| `AccessTokenNotFound` | token 响应缺 `access_token` | IdP 异常;抓取(脱敏后的)响应 |
-| `InvalidExpiresIn` | `expires_in` ≤ 0 → 退化缓存 | 查 IdP;临时,下次刷新恢复 |
-| `ClientRequestCanceled`(Experimental) | 调用方在凭证请求完成前取消了 `context` | 调用方超时/截止命中时的预期行为;`errors.Is(err, context.Canceled)` / `context.DeadlineExceeded` 区分取消原因 |
-| `CachedRefreshInBackoff`(Experimental) | BLOCK 模式 stale 请求在刷新失败后的 10s 退避窗内被短路 | 稍后重试;保护 IdP 不被刷新洪流冲击 |
-| `CachedResultStale` | 降级返回了过期缓存值 | 排查上游刷新失败 |
-| `RefreshPanicRecovered`(Experimental) | 刷新 goroutine panic 被恢复;错误把 recovered 值以字符串形式带在 message 中 | 当作 SDK bug —— 抓日志上报;下次调用恢复刷新 |
-| `GcpVmIdentityTokenFetchFailed` / `AzureVmIdentityTokenFetchFailed` / `*Empty` / `AzureVmIdentityTokenInvalidJson` | 云元数据服务拉取失败 | 确认工作负载确实在所声称的云 VM 上、IMDS 端点可达 |
-| `OAuth2Error`(`OAuth2Failed`) | OAuth2 错误响应且无标准 `error` 字段 | 检视 IdP 响应;查 `clientId`/`scope`/`audience` |
-| `UnexpectedError` | 内部未覆盖分支 | 当作 SDK bug —— 带日志上报 |
+- [配置与迁移](docs/core-parity-migration.md)：刷新策略、扩展、超时及 User-Agent。
+- [运行样例](samples/README.md)：4 个可执行程序。
+- [集成测试](integration/README.md)：环境准备和场景索引。
+- [贡献指南](CONTRIBUTING.md) · [发布流程](RELEASE.md) · [安全策略](SECURITY.md)。
 
 ## 支持与反馈
 
-- **问题反馈**：如有问题或建议，请提交 [GitHub Issue](https://github.com/cloud-idaas/idaas-go-core-sdk/issues)
-- **安全漏洞**：请通过 [GitHub Security Advisories](https://github.com/cloud-idaas/idaas-go-core-sdk/security/advisories/new) 私下报告，不要提交公开 Issue
+普通问题通过 [GitHub Issues](https://github.com/cloud-idaas/idaas-go-core-sdk/issues) 反馈；
+安全漏洞请通过 [GitHub Security Advisories](https://github.com/cloud-idaas/idaas-go-core-sdk/security/advisories/new) 私密报告。
 
 ## 许可证
 
-本项目基于 [Apache License 2.0](LICENSE) 许可证授权。
+[Apache License 2.0](LICENSE)。

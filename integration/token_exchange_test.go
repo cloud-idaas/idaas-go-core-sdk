@@ -8,7 +8,9 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/cloud-idaas/idaas-go-core-sdk/credential"
 	"github.com/cloud-idaas/idaas-go-core-sdk/internal/implementation"
 	"github.com/cloud-idaas/idaas-go-core-sdk/provider"
 )
@@ -65,7 +67,15 @@ func TestTokenExchange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RFC 8693 token exchange 失败（确认实例已开通 token-exchange）: %v\n%s", err, describeError(err))
 	}
-	assertCredential(t, cred, "")
+	wantScope := targetScope
+	if wantScope == "" {
+		wantScope = cfg.Scope
+	}
+	assertCredential(t, cred, wantScope)
+	response, ok := cred.(*credential.IDaaSTokenResponse)
+	if !ok || response.GetIssuedTokenType() == "" || response.GetExpiresAt() <= time.Now().Unix() {
+		t.Error("交换结果缺签发类型或有效的绝对期限")
+	}
 
 	if cred.GetAccessToken() == subjectToken {
 		t.Log("注意：换出的 token 与 subject token 相同，请核对服务端是否为直通语义")

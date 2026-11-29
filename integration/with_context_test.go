@@ -34,7 +34,7 @@ func TestGetCredentialWithContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetCredentialWithContext(Background) 失败: %v", err)
 	}
-	assertCredential(t, cred, "cloud_account_resource:manage_all")
+	assertCredential(t, cred, cfg.Scope)
 	t.Log("✅ GetCredentialWithContext(Background) 成功")
 
 	// 2. 带 cancel 的 context（不取消，正常完成）
@@ -82,7 +82,7 @@ func TestGetCredentialWithDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetCredentialWithContext(30s timeout) 失败: %v", err)
 	}
-	assertCredential(t, cred, "cloud_account_resource:manage_all")
+	assertCredential(t, cred, cfg.Scope)
 	t.Log("✅ GetCredentialWithContext(30s timeout) 成功")
 
 	// 2. 极短 deadline（1ns，可能命中缓存而不触发超时）

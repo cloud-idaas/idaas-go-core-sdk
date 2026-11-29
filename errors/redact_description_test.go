@@ -51,16 +51,16 @@ func TestRedactDescription_PlainTextUnchanged(t *testing.T) {
 	}
 }
 
-// TestOAuth2Error_Error_DescriptionWithTokenRedacted Error() 输出不含原始 token。
-func TestOAuth2Error_Error_DescriptionWithTokenRedacted(t *testing.T) {
+// Descriptions are explicitly accessible diagnostics, never automatic log text.
+func TestOAuth2Error_Error_DescriptionOmitted(t *testing.T) {
 	tok := fakeToken()
 	err := NewOAuth2Error(400, "invalid_grant", "bad token: "+tok, "", nil)
 	msg := err.Error()
 	if strings.Contains(msg, tok) {
 		t.Errorf("Error() must not leak token, got %q", msg)
 	}
-	if !strings.Contains(msg, "***") {
-		t.Errorf("Error() should contain redaction placeholder, got %q", msg)
+	if msg != "[OAuth2 invalid_grant] (HTTP 400)" {
+		t.Errorf("Error() should contain only safe metadata, got %q", msg)
 	}
 	// FullDescription 仍保留完整原文(供 errors.As 后结构化排查)。
 	if got := err.FullDescription(); !strings.Contains(got, tok) {
@@ -68,10 +68,8 @@ func TestOAuth2Error_Error_DescriptionWithTokenRedacted(t *testing.T) {
 	}
 }
 
-// TestTruncateForLog_UTF8Boundary 验证截断回退到码点边界,不产生非法 UTF-8。
-// 通过 Error() 间接测 truncateForLog:error_description 用多字节字符(中文,3 字节)
-// 填充到超过 512 字节,切点落在续续字节上必须回退。
-func TestTruncateForLog_UTF8Boundary(t *testing.T) {
+// Long Unicode diagnostics must not enter the summary, even partially.
+func TestOAuth2Error_Error_LongDescriptionOmitted(t *testing.T) {
 	// 200 个 "中" = 600 字节,超过 512。512 落在第 171 个 "中" 的第 2 字节(续续字节)。
 	desc := strings.Repeat("中", 200)
 	err := NewOAuth2Error(500, "server_error", desc, "", nil)
@@ -79,8 +77,8 @@ func TestTruncateForLog_UTF8Boundary(t *testing.T) {
 	if !utf8.ValidString(msg) {
 		t.Errorf("Error() produced invalid UTF-8 after truncation")
 	}
-	if !strings.Contains(msg, "(truncated)") {
-		t.Errorf("expected truncation marker, got suffix %q", msg[len(msg)-30:])
+	if msg != "[OAuth2 server_error] (HTTP 500)" {
+		t.Errorf("expected metadata-only summary, got %q", msg)
 	}
 	if !strings.Contains(msg, "server_error") {
 		t.Errorf("expected OAuth code in message, got %q", msg)

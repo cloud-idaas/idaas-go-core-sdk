@@ -2,7 +2,9 @@ package util
 
 import (
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rsa"
+	"fmt"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
@@ -52,4 +54,26 @@ func SignJwtRS256(claims jwt.MapClaims, privateKey *rsa.PrivateKey) (string, err
 func SignJwtES256(claims jwt.MapClaims, privateKey *ecdsa.PrivateKey) (string, error) {
 	token := jwt.NewWithClaims(jwt.SigningMethodES256, claims)
 	return token.SignedString(privateKey)
+}
+
+// SignJwtECDSA selects the algorithm matching the actual key curve.
+func SignJwtECDSA(claims jwt.MapClaims, privateKey *ecdsa.PrivateKey) (string, error) {
+	if privateKey == nil {
+		return "", fmt.Errorf("ECDSA private key is nil")
+	}
+	if privateKey == nil || privateKey.Curve == nil || privateKey.D == nil {
+		return "", jwt.ErrInvalidKey
+	}
+	var method *jwt.SigningMethodECDSA
+	switch privateKey.Curve {
+	case elliptic.P256():
+		method = jwt.SigningMethodES256
+	case elliptic.P384():
+		method = jwt.SigningMethodES384
+	case elliptic.P521():
+		method = jwt.SigningMethodES512
+	default:
+		return "", fmt.Errorf("unsupported ECDSA curve")
+	}
+	return jwt.NewWithClaims(method, claims).SignedString(privateKey)
 }

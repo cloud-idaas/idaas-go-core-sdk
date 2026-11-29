@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
 	"github.com/cloud-idaas/idaas-go-core-sdk/domain"
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
 )
@@ -169,9 +170,18 @@ func TestAwsEc2Provider_GetAttestedDocument_Success(t *testing.T) {
 	mock := &mockAuthHttpClient{
 		executeFn: func(req *domain.HttpRequest) (*domain.HttpResponse, error) {
 			if req.Method == enums.HttpMethodPut {
+				if req.URL != "http://169.254.169.254/latest/api/token" {
+					t.Fatalf("unexpected IMDSv2 token URL: %q", req.URL)
+				}
 				return &domain.HttpResponse{StatusCode: 200, Body: []byte("aws-metadata-token")}, nil
 			}
 			if req.Method == enums.HttpMethodGet {
+				if req.URL != "http://169.254.169.254/latest/dynamic/instance-identity/rsa2048" {
+					t.Fatalf("expected the RSA-2048 identity endpoint, got %q", req.URL)
+				}
+				if req.Headers[constants.HeaderXAwsEc2MetadataToken] != "aws-metadata-token" {
+					t.Fatal("identity request is missing the IMDSv2 session token")
+				}
 				return &domain.HttpResponse{StatusCode: 200, Body: []byte("MIIB\nIYB\nZkY=\n")}, nil
 			}
 			return &domain.HttpResponse{StatusCode: 500, Body: []byte("err")}, nil

@@ -59,7 +59,7 @@ func flattenKVIntegration(kv []interface{}) string {
 }
 
 // withCapturingLogger 注入 capturingLogger 作为包级 default,返回 logger 与恢复函数。
-func withCapturingLogger(t *testing.T) (*capturingLogger, func()) {
+func withCapturingLogger(t *testing.T) (captured *capturingLogger, restore func()) {
 	t.Helper()
 	orig := logger.Default()
 	cl := &capturingLogger{}

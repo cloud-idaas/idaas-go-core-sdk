@@ -5,6 +5,7 @@
 package integration
 
 import (
+	stderrors "errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -14,9 +15,45 @@ import (
 	idaaserrors "github.com/cloud-idaas/idaas-go-core-sdk/errors"
 )
 
+// Separate semantic rejection from the exact EIAM-code assertion below. EIAM
+// returns an invalid_client extension code; preserve that code, do not
+// normalize it or accept a network failure as successful credential rejection.
+func TestWrongSecretRejectedWithOAuthMetadata(t *testing.T) {
+	skipIfIntegrationDisabled(t)
+	cfg := loadConfig(t, "client_secret_basic")
+	ensureCredentials(t, cfg)
+	control, err := newProvider(cfg).GetCredential()
+	if err != nil {
+		t.Fatal("同链路有效凭据对照失败，不能验证错误密钥")
+	}
+	assertCredential(t, control, cfg.Scope)
+	const wrongSecret = "synthetic-live-negative-secret"
+	t.Setenv(cfg.AuthnConfiguration.ClientSecretEnvVarName, wrongSecret)
+	_, err = newProvider(cfg).GetCredential()
+	if err == nil {
+		t.Fatal("错误密钥未被拒绝")
+	}
+	var oauthErr *idaaserrors.OAuth2Error
+	if !stderrors.As(err, &oauthErr) || oauthErr == nil {
+		t.Fatal("未交付结构化 OAuth 错误；网络错误不能代替凭据拒绝")
+	}
+	if oauthErr.HTTPStatus != 400 && oauthErr.HTTPStatus != 401 {
+		t.Errorf("凭据拒绝的 HTTP 状态为 %d", oauthErr.HTTPStatus)
+	}
+	code := oauthErr.OAuthCode
+	if code != "invalid_client" && !strings.HasPrefix(code, "invalid_client.") && !strings.HasPrefix(code, "invalid_client_") {
+		t.Error("未返回预期的客户端认证失败错误类别；原始错误码未打印")
+	}
+	if strings.Contains(err.Error(), wrongSecret) {
+		t.Error("SDK 常规错误字符串泄漏了测试密钥")
+	}
+}
+
 // TestWrongClientSecretInvalidClient 用一把注入的假 client_secret 打真实 endpoint：
 //
-//  1. 必须被拒绝，且错误码是 invalid_client（RFC 6749 标准名，SDK 的 OAuth2Error 原样透出）；
+//  1. 必须返回 HTTP 400 和 invalid_client_credential；这是 EIAM2
+//     ErrorMessageCode.INVALID_CLIENT_CREDENTIAL 及 Basic 密钥校验的实际契约。
+//     SDK 应原样保留服务端错误码，不应改写成 RFC 的通用 invalid_client。
 //  2. 错误文本与 describeError 摊平结果都不得出现注入的假 secret。
 //
 // 环境噪音防御：返回 DNS/连接类错误说明 endpoint 不可达，与凭证校验无关，skip 而非 FAIL
@@ -47,9 +84,10 @@ func TestWrongClientSecretInvalidClient(t *testing.T) {
 		}
 	}
 
-	const invalidClient = "invalid_client"
-	if !idaaserrors.HasCode(err, invalidClient) {
-		t.Errorf("错误码应含 %s, 实际: %v\n%s", invalidClient, err, describeError(err))
+	const invalidClientCredential = "invalid_client_credential"
+	var oauthErr *idaaserrors.OAuth2Error
+	if !stderrors.As(err, &oauthErr) || oauthErr.HTTPStatus != 400 || oauthErr.OAuthCode != invalidClientCredential || !idaaserrors.HasCode(err, invalidClientCredential) {
+		t.Error("未保留 EIAM2 的 HTTP 400 结构化凭据错误及精确错误码；原始错误未输出")
 	}
 
 	if strings.Contains(err.Error(), bogus) {
