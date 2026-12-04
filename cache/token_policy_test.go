@@ -25,21 +25,29 @@ func TestTokenPolicyWindowsAndFailureModes(t *testing.T) {
 				t.Run(string(mode)+stage+map[bool]string{true: "fail", false: "success"}[fail], func(t *testing.T) {
 					clock := &parityClock{}
 					clock.set(start)
-					done := make(chan struct{}, 1)
+					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+					defer cancel()
+					allowPrefetch := make(chan struct{})
 					var calls int32
-					s := NewCachedResultSupplier(func(context.Context) (*RefreshResult[string], error) {
+					s := NewCachedResultSupplier(func(refreshCtx context.Context) (*RefreshResult[string], error) {
 						atomic.AddInt32(&calls, 1)
-						defer func() { done <- struct{}{} }()
+						if stage == "prefetch" {
+							select {
+							case <-allowPrefetch:
+							case <-refreshCtx.Done():
+								return nil, refreshCtx.Err()
+							}
+						}
 						if fail {
 							return nil, failure
 						}
 						return &RefreshResult[string]{Value: "new", PrefetchTime: start.Add(50 * time.Second), StaleTime: start.Add(80 * time.Second), ExpiresAt: start.Add(100 * time.Second)}, nil
-					}, enums.StaleValueBehaviorAllow).WithClock(clock).WithTokenPolicy(mode)
+					}, enums.StaleValueBehaviorAllow).WithClock(clock).WithTokenPolicy(mode).WithBaseContext(ctx)
 					old := &RefreshResult[string]{Value: "old", PrefetchTime: start.Add(2 * time.Second), StaleTime: start.Add(4 * time.Second), ExpiresAt: start.Add(6 * time.Second)}
 					s.cachedResult = old
 					offset := map[string]time.Duration{"fresh": time.Second, "prefetch": 2 * time.Second, "waiting": 4 * time.Second, "equal-expiry": 6 * time.Second, "expired": 7 * time.Second}[stage]
 					clock.set(start.Add(offset))
-					got, err := s.Get()
+					got, err := s.GetWithContext(ctx)
 					wantErr := fail && stage != "fresh" && stage != "prefetch" && (mode == enums.FailureModeStrict || stage == "equal-expiry" || stage == "expired")
 					if (err != nil) != wantErr {
 						t.Fatalf("result=%v error=%v wantErr=%v", got, err, wantErr)
@@ -57,10 +65,27 @@ func TestTokenPolicyWindowsAndFailureModes(t *testing.T) {
 						}
 					}
 					if stage == "prefetch" {
-						select {
-						case <-done:
-						case <-time.After(time.Second):
+						// The first read must finish while refresh is pending. Then verify
+						// the token delivered after the background refresh settles.
+						s.mu.RLock()
+						refresh := s.ongoingRefresh
+						s.mu.RUnlock()
+						if refresh == nil {
 							t.Fatal("prefetch not started")
+						}
+						close(allowPrefetch)
+						select {
+						case <-refresh.done:
+						case <-ctx.Done():
+							t.Fatal("prefetch did not finish")
+						}
+						after, err := s.GetWithContext(ctx)
+						want := "new"
+						if fail {
+							want = "old"
+						}
+						if err != nil || after == nil || after.Value != want {
+							t.Fatalf("after prefetch: got %v, error %v, want %s", after, err, want)
 						}
 					}
 					if fail && stage == "waiting" {
