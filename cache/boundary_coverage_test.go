@@ -15,9 +15,7 @@ import (
 func TestBoundary_GetWithContext_ExpiresAtExactBoundary(t *testing.T) {
 	mock := NewMockClock(time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC))
 
-	var callCount int32
 	refreshFunc := func(_ context.Context) (*RefreshResult[string], error) {
-		atomic.AddInt32(&callCount, 1)
 		return &RefreshResult[string]{
 			Value:     "cached",
 			ExpiresAt: mock.Now().Add(1 * time.Hour),
@@ -43,12 +41,8 @@ func TestBoundary_GetWithContext_ExpiresAtExactBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected no error at exact ExpiresAt, got: %v", err)
 	}
-	if result2 == nil || result2.Value != "cached" {
-		t.Errorf("expected cached value at exact ExpiresAt, got: %v", result2)
-	}
-	// 不应触发额外的同步刷新
-	if got := atomic.LoadInt32(&callCount); got != 1 {
-		t.Errorf("callCount = %d, want 1 (no sync refresh at exact boundary)", got)
+	if result2 != result1 {
+		t.Error("expected the original cached result at exact ExpiresAt")
 	}
 }
 
@@ -57,9 +51,7 @@ func TestBoundary_GetWithContext_ExpiresAtExactBoundary(t *testing.T) {
 func TestBoundary_GetWithContext_StaleBlock(t *testing.T) {
 	mock := NewMockClock(time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC))
 
-	var callCount int32
 	refreshFunc := func(_ context.Context) (*RefreshResult[string], error) {
-		atomic.AddInt32(&callCount, 1)
 		return &RefreshResult[string]{
 			Value:     "stale-block",
 			ExpiresAt: mock.Now().Add(1 * time.Hour),
@@ -70,25 +62,23 @@ func TestBoundary_GetWithContext_StaleBlock(t *testing.T) {
 	supplier.clock = mock
 
 	// 建立缓存
-	result1, _ := supplier.Get()
+	result1, err := supplier.Get()
+	if err != nil {
+		t.Fatalf("first Get failed: %v", err)
+	}
 	if result1.Value != "stale-block" {
 		t.Fatalf("first value = %q, want %q", result1.Value, "stale-block")
 	}
 
-	// 推进到 stale 窗口：StaleTime < now < ExpiresAt
-	// StaleTime ≈ expiresAt - 12min，设 now = expiresAt - 6min
+	// 推进到 stale 窗口，缓存仍在有效期内。
 	mock.SetTime(result1.ExpiresAt.Add(-6 * time.Minute))
 
 	result2, err := supplier.GetWithContext(context.Background())
 	if err != nil {
 		t.Fatalf("expected no error in stale window with Block, got: %v", err)
 	}
-	if result2 == nil || result2.Value != "stale-block" {
-		t.Errorf("expected cached value in stale window, got: %v", result2)
-	}
-	// Block 在 stale 窗口不触发同步刷新，callCount 应仍为 1
-	if got := atomic.LoadInt32(&callCount); got != 1 {
-		t.Errorf("callCount = %d, want 1 (Block should not refresh in stale window)", got)
+	if result2 != result1 {
+		t.Error("expected the original cached result in the stale window")
 	}
 }
 
