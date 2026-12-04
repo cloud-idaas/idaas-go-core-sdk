@@ -23,7 +23,7 @@ It supports Client Secret, private keys, Private CA, OIDC, PKCS7 and credential 
 
 ## Requirements
 
-Go 1.18 or later. Repository samples and the optional slog adapter require Go 1.21.
+Go 1.18 or later. The standard samples and optional slog adapter require Go 1.21. The human federation example requires Go 1.25.
 
 ## Install Go SDK
 
@@ -117,15 +117,15 @@ Repeated initialization is a no-op; call `factory.Reset()` before changing confi
 | --- | --- |
 | `idaasInstanceId`, `clientId` | Required instance and application IDs |
 | `issuer`, `tokenEndpoint` | Required instance endpoints; use HTTPS |
-| `scope` | Required space-separated `audience\|permission` items with one audience; `audience\|.all` requests all permissions granted to the client for that audience |
+| `scope` | Required. CLIENT and federated HUMAN use space-separated `audience\|permission` items for one audience. Standalone HUMAN uses OAuth scopes such as `openid offline_access`. |
 | `authnConfiguration` | Required; `identityType` defaults to `CLIENT` |
 | `deviceAuthorizationEndpoint` | Required for `HUMAN` |
 | `openApiEndpoint` | Required only by plugins that call EIAM OpenAPI |
 | `developerApiEndpoint` | Optional Developer API endpoint |
 | `httpConfiguration` | Optional; `connectTimeout`/`readTimeout` are milliseconds, default 5000/10000, allowed range 2000–60000; absent or zero uses the default |
-| `failureMode` | In the shared-refresh waiting phase, default `LENIENT` may return a still-valid fallback; `STRICT` reports failure. Neither delivers expired tokens |
-| `allowInsecureEndpoint` | Default `false`; allows explicit HTTP when enabled |
-| `httpConfiguration.unsafeIgnoreSslCert` | Default `false`; disables certificate verification when enabled |
+| `failureMode` | In the shared-refresh waiting phase, default `LENIENT` may return a still-valid fallback. `STRICT` reports failure. Both modes reject expired tokens and invalidate an application token on a definitive HUMAN federation refusal |
+| `allowInsecureEndpoint` | Defaults to `false`. CLIENT can enable explicit HTTP for local testing. HUMAN requires `false`. |
+| `httpConfiguration.unsafeIgnoreSslCert` | Defaults to `false`. CLIENT can disable certificate verification for local testing. HUMAN requires `false`. |
 
 `issuer` identifies the IDaaS token issuer; `tokenEndpoint` handles OAuth token requests. Use the actual values provided by your instance.
 A scope can request multiple permissions, for example `api.example.com|read:file api.example.com|write:file`,
@@ -150,7 +150,8 @@ The fields below belong to `authnConfiguration`.
 PEM is a text encoding with `BEGIN ...` / `END ...` markers. Private-key environment variables accept PEM text or a key-file path.
 For PCA, the leaf certificate represents the application; intermediate CA certificates connect it to the root CA trusted by IDaaS. A root certificate cannot replace the leaf certificate.
 Kubernetes OIDC uses the mounted ServiceAccount token unless an explicit file source is configured.
-`COMPUTER` requires `oidcTokenFilePath` or `oidcTokenFilePathEnvVarName`.
+For CLIENT OIDC on `COMPUTER`, set `oidcTokenFilePath` or `oidcTokenFilePathEnvVarName` when using the default file source. Supply a custom source with `WithOidcTokenProvider`.
+For HUMAN OIDC on `COMPUTER`, see the [human federation guide](docs/human-federation.md).
 For cloud setup and source injection, see the [configuration and migration guide](docs/core-parity-migration.md).
 
 ### Human Device Code Login Configuration Example
@@ -170,9 +171,9 @@ a verification URI and short-lived user code, the user enters the code and autho
 and the SDK polls for the result. `humanAuthenticateClientId` identifies the human-login client;
 replace or confirm `iap_developer` against your actual configuration.
 
-Omit `authnMethod`. Login starts when credentials are requested.
-The default callback displays the verification URI and user code on stdout.
-Server integrations must set `factory.GetInstance().WithUserCodeHandler(...)` before initialization.
+Omit `authnMethod`. The first credential request starts device authorization if needed.
+The default prompt displays the verification URI and user code on interactive stdout.
+To authorize with redirected stdout, configure `factory.GetInstance().WithUserCodeHandler(...)` before initialization.
 Upgrading from an unbound HUMAN disk cache requires one fresh authorization.
 
 ### Plugin Configuration Example
@@ -257,3 +258,7 @@ Report vulnerabilities privately through [GitHub Security Advisories](https://gi
 ## License
 
 [Apache License 2.0](LICENSE).
+
+## Human federation for local development
+
+Use `HUMAN + OIDC + COMPUTER` for device authorization followed by target application authentication. Keep the human client and scope separate from the target application. See [configuration, cache migration and setup](docs/human-federation.md).

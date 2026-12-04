@@ -5,7 +5,10 @@ import (
 	"strings"
 
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
+	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
 )
+
+const humanClientIDEmpty = "HumanAuthenticateClientIdNotFound"
 
 // IdentityAuthenticationConfiguration 身份认证配置结构体
 type IdentityAuthenticationConfiguration struct {
@@ -45,13 +48,24 @@ type IdentityAuthenticationConfiguration struct {
 func (c *IdentityAuthenticationConfiguration) UnmarshalJSON(data []byte) error {
 	// 使用别名类型避免递归调用 UnmarshalJSON
 	type rawConfig IdentityAuthenticationConfiguration
-	var raw rawConfig
+	var raw struct {
+		rawConfig
+		HumanClientID json.RawMessage `json:"humanAuthenticateClientId"`
+	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-
-	*c = IdentityAuthenticationConfiguration(raw)
-	c.normalizeEnums()
+	decoded := IdentityAuthenticationConfiguration(raw.rawConfig)
+	decoded.normalizeEnums()
+	if raw.HumanClientID != nil {
+		if err := json.Unmarshal(raw.HumanClientID, &decoded.HumanAuthenticateClientId); err != nil {
+			return err
+		}
+		if decoded.IdentityType == enums.AuthenticationIdentityHuman && strings.TrimSpace(decoded.HumanAuthenticateClientId) == "" {
+			return errors.NewConfigError(humanClientIDEmpty, "humanAuthenticateClientId cannot be empty", nil)
+		}
+	}
+	*c = decoded
 	return nil
 }
 

@@ -6,6 +6,8 @@ Target: **v0.1.0-beta.2**. See [configuration and migration](docs/core-parity-mi
 
 ### Added
 
+- Java-compatible HUMAN + OIDC + COMPUTER federation with shared human sessions, separate target scopes, strict device timing and context-bound private caches.
+- Device login requires an interactive terminal or an explicit UI callback. A rejected refresh can recover from a privately cached rotation by another process for the same device login.
 - Standalone token-exchange providers with `Close()`, request-level authentication, audience and extension fields.
 - Custom OIDC/PKCS7 sources, configurable source timeouts and configuration-aware plugins.
 - `ExpiresAt` and `IssuedTokenType` token fields; independent response snapshots.
@@ -30,6 +32,8 @@ Target: **v0.1.0-beta.2**. See [configuration and migration](docs/core-parity-mi
 ### Fixed
 
 - Preserve hard expiry through caching, plugin normalization and response copying.
+- Discard the affected application's cached scope token on a definitive HUMAN federation refusal.
+- Bound disk-cache lock waits so a contended cache does not block token delivery indefinitely.
 - Honor caller wait cancellation without interrupting shared refresh; isolate initialization, scope acquisition and Reset generations.
 - Keep credential material and panic payloads out of automatic diagnostics; ECS test scripts persist only status and timing.
 - Reject cross-origin redirects and redirect userinfo; retain typed transport error causes.
@@ -54,12 +58,15 @@ Beta consumers must review these changes before upgrading:
 | `NewCachedResultSupplier` | Remove the old third `prefetchThreshold` argument |
 | `ExchangeToken` | Pass `provider.TokenExchangeRequest` |
 | HTTP configuration | Timeouts are milliseconds; use `unsafeIgnoreSslCert`. Legacy `unsafeIgnoreSSLCert` still decodes with a warning |
+| HUMAN TLS | Use verified HTTPS. Initialization rejects `allowInsecureEndpoint` and `httpConfiguration.unsafeIgnoreSslCert` when enabled. |
+| Device authorization polling | Return the OAuth error code `authorization_pending` while authorization is pending. A plain-text HTTP 400 containing `pending` ends polling. |
 | Authentication enums | Use `TokenAuthnMethodPca`; `TokenAuthnMethodPCA` remains a deprecated alias. Correct `AWS_ESK` to `AWS_EKS`; this environment remains unsupported |
 | Error handling | Cancellation, body-read and refresh failures have more specific classifications; use typed codes and `errors.Is`/`errors.As` |
 
 `Initialize` normalizes an internal configuration copy; read effective values through `GetConfig()`.
 HUMAN requires `deviceAuthorizationEndpoint` and defaults `humanAuthenticateClientId` to `iap_developer`.
-COMPUTER OIDC requires a file source.
+CLIENT + COMPUTER OIDC uses a token file by default. HUMAN + COMPUTER OIDC uses device authorization.
+Both support an explicitly injected OIDC source.
 
 Removed unused exported constants: `GrantTypeAuthorizationCode`, `JVMConfigPathKey`, `ParamRedirectURI`,
 `ParamState`, `ParamCode`, `ParamResource`, `ParamAudience`, `ContentTypeRaw`.

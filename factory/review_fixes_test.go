@@ -59,6 +59,9 @@ func setupReviewHuman(t *testing.T, mode enums.FailureMode, expiry time.Duration
 	cache.SetClock(clk)
 	t.Cleanup(func() { cache.SetClock(previous) })
 	path := filepath.Join(t.TempDir(), "human.json")
+	if err := os.Chmod(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv(constants.EnvHumanCredentialCachePathKey, path)
 	deadline := start.Add(expiry).Unix()
 	cfg := validTestConfig()
@@ -69,7 +72,7 @@ func setupReviewHuman(t *testing.T, mode enums.FailureMode, expiry time.Duration
 	seed := &credential.IDaaSTokenResponse{AccessToken: "synthetic-human", TokenType: "Bearer", ExpiresIn: 3600, RefreshToken: "synthetic-refresh", ReceivedAt: start, ExpiresAt: &deadline}
 	data, err := json.Marshal(map[string]interface{}{
 		"instance_id": cfg.InstanceId, "client_id": constants.DefaultHumanAuthenticateClientId,
-		"token_endpoint": cfg.TokenEndpoint, "requested_scope": cfg.Scope, "token": seed,
+		"token_endpoint": cfg.TokenEndpoint, "device_authorization_endpoint": cfg.DeviceAuthorizationEndpoint, "requested_scope": cfg.Scope, "token": seed,
 	})
 	if err != nil {
 		t.Fatal(err)

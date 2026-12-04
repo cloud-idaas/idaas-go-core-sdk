@@ -3,6 +3,7 @@ package oauth2
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"net/url"
 	"strings"
 	"time"
@@ -454,11 +455,30 @@ func (u *OAuth2TokenUtil) GetDeviceCodeWithContext(
 	form.Set(constants.ParamClientID, clientId)
 	setIfNotEmpty(form, constants.ParamScope, scope)
 
-	var deviceCodeResp domain.DeviceCodeResponse
-	if err := u.postFormForTokenWithContext(ctx, deviceAuthorizationEndpoint, form.Encode(), &deviceCodeResp); err != nil {
+	// Raw fields distinguish omission from explicit null or zero.
+	var wire struct {
+		domain.DeviceCodeResponse
+		ExpiresIn json.RawMessage `json:"expires_in"`
+		ExpiresAt json.RawMessage `json:"expires_at"`
+		Interval  json.RawMessage `json:"interval"`
+	}
+	if err := u.postFormForTokenWithContext(ctx, deviceAuthorizationEndpoint, form.Encode(), &wire); err != nil {
 		return nil, err
 	}
-	return &deviceCodeResp, nil
+	response := wire.DeviceCodeResponse
+	for _, field := range []struct {
+		raw    json.RawMessage
+		target *int64
+	}{
+		{wire.ExpiresIn, &response.ExpiresIn},
+		{wire.ExpiresAt, &response.ExpiresAt},
+		{wire.Interval, &response.Interval},
+	} {
+		if len(field.raw) != 0 && (json.Unmarshal(field.raw, field.target) != nil || *field.target <= 0) {
+			return nil, errors.NewCredentialError(constants.InvalidDeviceCodeResponse, "invalid device authorization timing", nil)
+		}
+	}
+	return &response, nil
 }
 
 func (u *OAuth2TokenUtil) GetTokenByDeviceCodeWithContext(

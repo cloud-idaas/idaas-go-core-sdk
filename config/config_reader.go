@@ -39,6 +39,9 @@ func (r *ConfigReader) LoadFromFile(filePath string) (*IDaaSClientConfig, error)
 
 	var config IDaaSClientConfig
 	if err := json.Unmarshal(data, &config); err != nil {
+		if errors.HasCode(err, humanClientIDEmpty) {
+			return nil, err
+		}
 		return nil, errors.NewConfigError(
 			constants.LoadConfigFileFailed,
 			"Failed to parse config file "+filePath+" (invalid JSON): "+err.Error(),

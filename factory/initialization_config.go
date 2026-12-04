@@ -19,7 +19,7 @@ func prepareInitializationConfig(input *config.IDaaSClientConfig, hasOIDC, hasPK
 	applyConfigDefaults(cfg)
 
 	// Normalize 必须在 Validate **之前**:校验器对 endpoint 执行 https 硬失败。
-	normalizeEndpoints(cfg)
+	cfg.NormalizeEndpoints()
 
 	validator := config.NewConfigValidator()
 	if err := validator.ValidateWithSources(cfg, hasOIDC, hasPKCS7); err != nil {

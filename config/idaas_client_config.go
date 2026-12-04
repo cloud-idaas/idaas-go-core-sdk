@@ -37,6 +37,8 @@ type IDaaSClientConfig struct {
 
 	// FailureMode defaults to LENIENT. STRICT returns refresh errors; LENIENT may
 	// return a still-valid cached token. Expired tokens are never returned.
+	// A definitive HUMAN federation refusal clears the cached token for the
+	// affected scope in either mode.
 	FailureMode enums.FailureMode `json:"failureMode,omitempty"`
 
 	// MetricsEnabled 是否开启 SDK 内部指标上报。

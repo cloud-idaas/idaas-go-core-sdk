@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -16,9 +17,35 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/credential"
 	"github.com/cloud-idaas/idaas-go-core-sdk/domain"
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
+	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
 	"github.com/cloud-idaas/idaas-go-core-sdk/plugin"
 	"github.com/cloud-idaas/idaas-go-core-sdk/provider"
 )
+
+func TestFederationRejectionClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"OAuth client denial", errors.NewOAuth2Error(http.StatusBadRequest, "invalid_client_assertion", "", "", nil), true},
+		{"OAuth forbidden", errors.NewOAuth2Error(http.StatusForbidden, "", "", "", nil), true},
+		{"HTTP unauthorized", errors.NewHttpError("", "", http.StatusUnauthorized, nil), true},
+		{"HTTP forbidden", errors.NewHttpError("", "", http.StatusForbidden, nil), true},
+		{"OAuth unknown bad request", errors.NewOAuth2Error(http.StatusBadRequest, "unknown_error", "", "", nil), false},
+		{"OAuth rate limit", errors.NewOAuth2Error(http.StatusTooManyRequests, "access_denied", "", "", nil), false},
+		{"OAuth server failure", errors.NewOAuth2Error(http.StatusServiceUnavailable, "access_denied", "", "", nil), false},
+		{"server failure with denial cause", errors.NewServerError("", "", http.StatusServiceUnavailable,
+			errors.NewOAuth2Error(http.StatusForbidden, "access_denied", "", "", nil)), false},
+		{"context deadline", context.DeadlineExceeded, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isFederationRejection(tc.err); got != tc.want {
+				t.Fatalf("got rejection=%v, want %v", got, tc.want)
+			}
+		})
+	}
+}
 
 // mockHttpClientForImpl is a mock HttpClient for the implementation package tests.
 type mockHttpClientForImpl struct {

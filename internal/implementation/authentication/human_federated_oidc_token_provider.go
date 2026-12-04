@@ -1,13 +1,13 @@
 package authentication
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,9 +20,11 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
 	sdkerrors "github.com/cloud-idaas/idaas-go-core-sdk/errors"
 	"github.com/cloud-idaas/idaas-go-core-sdk/http"
+	"github.com/cloud-idaas/idaas-go-core-sdk/internal/deviceprompt"
 	"github.com/cloud-idaas/idaas-go-core-sdk/logger"
 	"github.com/cloud-idaas/idaas-go-core-sdk/oauth2"
 	"github.com/cloud-idaas/idaas-go-core-sdk/util"
+	"github.com/google/uuid"
 )
 
 const (
@@ -32,11 +34,8 @@ const (
 	DefaultScope = "openid offline_access"
 	// DefaultPollInterval 默认轮询间隔（秒）
 	DefaultPollInterval = 5
-	// MaxPollInterval Device Code 轮询间隔上界（秒）。
-	// RFC 8628 的 interval 由 IdP 返回,理论上无上界;若 IdP 异常返回超大值(或多次
-	// slow_down 累加),pollInterval 会增长到使单轮 sleep 超过剩余等待窗口,
-	// 虽被 remaining 夹到无功能危害,但语义上不合理且掩盖 IdP 异常。这里设 30s
-	// (6×DefaultPollInterval),兼顾 slow_down 降频诉求与合理轮询频率。
+	// MaxPollInterval is retained for source compatibility. Polling now respects
+	// the server interval and slow_down, bounded by the total device deadline.
 	MaxPollInterval = 30
 )
 
@@ -49,6 +48,7 @@ type HumanFederatedOidcTokenProvider struct {
 	tokenEndpoint               string
 	deviceAuthorizationEndpoint string
 	localHumanCachePath         string
+	legacyHumanCachePath        string
 	httpClient                  http.HttpClient
 	oauth2Util                  *oauth2.OAuth2TokenUtil
 	// staleBehavior 控制缓存进入 stale 窗口后的行为,由 factory 从配置注入,
@@ -65,23 +65,23 @@ type HumanFederatedOidcTokenProvider struct {
 	// (热路径)走 RLock，写路径(初始化/Close)走 Lock，统一建立同步关系。
 	supplierMu sync.RWMutex
 	supplier   *cache.CachedResultSupplier[credential.IDaaSTokenResponse]
+	closed     bool
+	cancel     context.CancelFunc
 
 	// baseCtx 由 factory 注入,随 Reset 取消;在 getOrCreateSupplier
 	// 构造 supplier 时经 WithBaseContext 注入,使 device flow 的后台刷新 worker
 	// 能感知宿主关闭。nil(直接构造/测试)时 supplier 回退 Background 零回归。
 	baseCtx context.Context
 
-	// userCodeHandler 是 Device Code 流程(RFC 8628)展示 user_code/验证 URI 的宿主回调。
-	// user_code 是一次性短码(设计上人类可见,非长生命周期凭证),
-	// 经此 handler 走 stdout/宿主 UI 而非结构化日志,避免进入持久化集中式日志后被他人
-	// 抢在合法用户前完成授权。默认 util.PrintUserCode(CLI 打印 stdout);服务端集成
-	// 必须注入 handler 覆盖。SDK 不对宿主回调 recover(:宿主回调 panic 属宿主责任)。
+	// A nil handler selects interactive stdout when device authorization is required.
 	userCodeHandler util.UserCodeHandler
+	promptMu        sync.Mutex
 
 	// lastToken 是最近一次获取到的 token，供下一次 refresh 取 refresh_token；
 	// nil 表示首次启动（先尝试本地缓存，再走 device flow）。tokenMu 不跨网络调用持有。
 	tokenMu   sync.Mutex
 	lastToken *credential.IDaaSTokenResponse
+	sessionID string // Private login lineage, accessed only by the serialized refresh operation.
 }
 
 // WithBaseContext 注入宿主生命周期 ctx。
@@ -99,16 +99,7 @@ func (p *HumanFederatedOidcTokenProvider) WithFailureMode(mode enums.FailureMode
 	return p
 }
 
-// WithUserCodeHandler 注入 Device Code 流程(RFC 8628)的 user_code 展示回调
-// 。handler 决定如何把 verification URI 与 user_code 展示给
-// 最终用户(CLI 打印 stdout、服务端渲染 web 页等),并可选地调 util.OpenBrowser
-// 打开浏览器(库边界 side-effect 由宿主决定,SDK 自身不主动打开)。
-//
-// 不注入时默认 util.PrintUserCode(CLI 打印 stdout);服务端集成(无终端)必须
-// 覆盖以避免 user_code 走 stdout 被同机其他用户读到(side-effect)。
-// SDK 不对宿主回调 recover(:宿主回调 panic 属宿主责任,不在库边界吞掉)。
-//
-// Experimental:beta 阶段接入;GA 前若 device flow 展示协议调整会变更签名。
+// WithUserCodeHandler sets the host UI for device authorization before first use.
 func (p *HumanFederatedOidcTokenProvider) WithUserCodeHandler(h util.UserCodeHandler) *HumanFederatedOidcTokenProvider {
 	if h == nil {
 		return p
@@ -184,29 +175,15 @@ func NewHumanFederatedOidcTokenProvider(
 		httpClient:                  httpClient,
 		oauth2Util:                  oauth2.NewOAuth2TokenUtil(httpClient),
 		staleBehavior:               staleBehavior,
-		// user_code 经 handler 走 stdout 而非结构化日志,
-		// 避免一次性展示码进入持久化集中式日志后被他人抢在合法用户前完成授权。
-		// 默认 util.PrintUserCode(CLI);服务端集成须 WithUserCodeHandler 覆盖。
-		userCodeHandler: util.PrintUserCode,
 	}
 
 	envPath := os.Getenv(constants.EnvHumanCredentialCachePathKey)
 	if envPath != "" {
 		provider.localHumanCachePath = envPath
-	} else {
-		// 默认路径：~/.cloud_idaas/human-cache/{instanceId}_{clientId}{_scopeSuffix}.json
-		// 文件名带 instanceId 维度,确保不同实例的同 clientId 缓存互不覆盖。
-		// instanceId 为空时(旧调用方)退化为 {clientId}{_scopeSuffix}.json,兼容已落盘文件。
-		// instanceId/clientId 经 sanitizeCacheSegment 收敛为安全文件名片段:
-		// 含路径分隔符或为路径元分量的输入会让 filepath.Join 穿越 human-cache 目录
-		// (实测 instanceId="../../../../tmp/pwn" 会落到 /tmp/pwn_client.json)。
-		// 非 DefaultScope 追加 scope 完整摘要,不同 scope 的磁盘令牌隔离,
-		// 避免请求 scope1 的 provider 复用 scope0 缓存的令牌。DefaultScope 不加后缀,
-		// 向后兼容已落盘的旧缓存文件。
-		homeDir, err := os.UserHomeDir()
-		if err != nil {
-			homeDir = "."
-		}
+	} else if homeDir, err := os.UserHomeDir(); err == nil && filepath.IsAbs(homeDir) {
+		baseDir := filepath.Join(homeDir, ".cloud_idaas", "human-cache")
+		provider.localHumanCachePath = filepath.Join(baseDir, provider.cacheFilename())
+		// Previously bound sessions can be imported once when the new file is absent.
 		scopeSuffix := scopeHashSuffix(effectiveScope)
 		iSeg := sanitizeCacheSegment(instanceId)
 		cSeg := sanitizeCacheSegment(clientId)
@@ -223,15 +200,7 @@ func NewHumanFederatedOidcTokenProvider(
 				fileName = iSeg + "_" + cSeg + scopeSuffix + ".json"
 			}
 		}
-		baseDir := filepath.Join(homeDir, ".cloud_idaas", "human-cache")
-		finalPath := filepath.Join(baseDir, fileName)
-		// 纵深防御:即便 sanitizeCacheSegment 出了回归,join+Clean 后的结果仍必须在
-		// baseDir 之内;否则退化到 baseDir 下的固定文件名,宁可缓存串用也不穿越目录。
-		if !strings.HasPrefix(filepath.Clean(finalPath)+string(filepath.Separator), filepath.Clean(baseDir)+string(filepath.Separator)) &&
-			filepath.Clean(finalPath) != filepath.Clean(baseDir) {
-			finalPath = filepath.Join(baseDir, "fallback_cache.json")
-		}
-		provider.localHumanCachePath = finalPath
+		provider.legacyHumanCachePath = filepath.Join(baseDir, fileName)
 	}
 
 	// 构造函数不再触发 IO/Device Code 流程。
@@ -245,7 +214,13 @@ func NewHumanFederatedOidcTokenProvider(
 
 // GetOidcToken 获取 OIDC Token。内部委托给 GetCredentialWithContext,使用 context.Background()。
 func (p *HumanFederatedOidcTokenProvider) GetOidcToken() (string, error) {
-	result, err := p.GetCredentialWithContext(context.Background())
+	return p.GetOidcTokenWithContext(context.Background())
+}
+
+// GetOidcTokenWithContext reads the shared human session while allowing this
+// caller to stop waiting. The factory owns the session's lifecycle context.
+func (p *HumanFederatedOidcTokenProvider) GetOidcTokenWithContext(ctx context.Context) (string, error) {
+	result, err := p.GetCredentialWithContext(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -302,9 +277,16 @@ func (p *HumanFederatedOidcTokenProvider) getSupplier() *cache.CachedResultSuppl
 		p.supplier.WithScope(p.scope)
 		// 注入 factory baseCtx:device flow 后台刷新 worker
 		// 据此感知宿主关闭。nil(直接构造/测试)时 supplier 内部回退 Background。
-		if p.baseCtx != nil {
-			p.supplier.WithBaseContext(p.baseCtx)
+		base := p.baseCtx
+		if base == nil {
+			base = context.Background()
 		}
+		ctx, cancel := context.WithCancel(base)
+		p.cancel = cancel
+		if p.closed {
+			cancel()
+		}
+		p.supplier.WithBaseContext(ctx)
 		// device flow 最长 180s(MaxWaitIntervalSeconds)等待用户扫码,
 		// 默认 asyncRefreshTimeout=120s 会截断合法流程,设为 190s 覆盖完整等待窗口。
 		p.supplier.WithAsyncRefreshTimeout(time.Duration(MaxWaitIntervalSeconds)*time.Second + 10*time.Second)
@@ -312,24 +294,17 @@ func (p *HumanFederatedOidcTokenProvider) getSupplier() *cache.CachedResultSuppl
 	return p.supplier
 }
 
-// Close 释放 supplier 持有的后台资源。
-//
-// Human provider 不复用 AbstractRefreshedCredentialProvider(它直接持有 supplier),
-// 因此单独实现 Close:provider 不再被使用时(如 factory Reset)释放注入的
-// PrefetchStrategy / 后台 goroutine,避免孤儿 goroutine 泄漏。
-// supplier 尚未懒初始化(从未获取过凭证)时为 no-op。多次调用安全。
-//
-// 在 supplierMu 锁内读取并置空 supplier，与 getSupplier 的读写建立
-// happens-before，消除原 bare read 的 data race。CachedResultSupplier.Close
-// 自身幂等，即便 getSupplier 并发拿到旧引用也只是对一个已 Close 的 supplier
-// 多调一次 Close（no-op）。
+// Close permanently retires this session without canceling its caller-owned context.
 func (p *HumanFederatedOidcTokenProvider) Close() error {
 	p.supplierMu.Lock()
-	s := p.supplier
-	p.supplier = nil
+	p.closed = true
+	supplier, cancel := p.supplier, p.cancel
 	p.supplierMu.Unlock()
-	if s != nil {
-		return s.Close()
+	if cancel != nil {
+		cancel()
+	}
+	if supplier != nil {
+		return supplier.Close()
 	}
 	return nil
 }
@@ -358,28 +333,17 @@ func (p *HumanFederatedOidcTokenProvider) refresh(ctx context.Context) (*cache.R
 			}
 			logger.Default().Info(ctx, "token authn time",
 				"event", "human.token_authn", "timestamp", cache.GetClock().Now().UnixMilli())
-			p.writeToLocalCache(token)
+			p.persistNewSession(ctx, token)
 		}
 	} else {
-		refreshToken := last.GetRefreshToken()
 		var err error
-		if refreshToken != "" {
-			token, err = p.refreshToken(ctx, refreshToken)
-		}
-		// 若服务端在 refresh 响应中省略了 refresh_token(新 token 的
-		// RefreshToken 为空),保留/复用旧 token 的 refresh_token,避免下次刷新
-		// 因 refresh_token 为空而回退到 device flow,迫使用户重新授权。
-		if token != nil && token.RefreshToken == "" {
-			token.RefreshToken = last.RefreshToken
-		}
-		if token == nil {
-			// refresh_token 缺失或刷新失败时的回退策略:
-			// - 仅当 refresh_token 确认失效 (invalid_grant) 才回退到 device flow,
-			// 重新引导用户授权——这是拿到新 human token 的唯一途径;
-			// - 网络抖动等瞬时错误不回退,直接向上抛出,避免每次瞬时故障都强迫用户重新扫码。
+		if last.RefreshToken != "" {
+			token, err = p.refreshSession(ctx, last)
 			if err != nil && !isInvalidGrantError(err) {
 				return nil, err
 			}
+		}
+		if token == nil {
 			if err != nil {
 				logger.Default().Warn(ctx, "refresh token invalid, falling back to device flow",
 					"event", "human.fallback_device_flow", "error_code", "invalid_grant")
@@ -388,11 +352,10 @@ func (p *HumanFederatedOidcTokenProvider) refresh(ctx context.Context) (*cache.R
 			if err != nil {
 				return nil, err
 			}
+			p.persistNewSession(ctx, token)
 		}
 		logger.Default().Info(ctx, "token refresh time",
 			"event", "human.token_refresh", "timestamp", cache.GetClock().Now().UnixMilli())
-		// 每次刷新都写入本地缓存
-		p.writeToLocalCache(token)
 	}
 
 	if err := token.Normalize(token.ReceivedAt, cache.GetClock().Now()); err != nil {
@@ -411,61 +374,75 @@ func (p *HumanFederatedOidcTokenProvider) refresh(ctx context.Context) (*cache.R
 	return &result, nil
 }
 
-// tryReuseLocalCache 尝试复用本地缓存 (ctx 透传)。
-// 返回 (nil, nil) 表示没有可用缓存(文件不存在/解析失败/access_token 为空/无 refresh_token);
-// 返回 (token, nil) 表示成功复用缓存或刷新成功;
-// 返回 (nil, err) 表示缓存刷新遇到瞬时错误(网络/5xx/cancel),调用方应传播而非回退 device flow。
-// invalid_grant 错误返回 (nil, nil),表示 token 确认失效,调用方可回退 device flow。
-func (p *HumanFederatedOidcTokenProvider) tryReuseLocalCache(ctx context.Context) (*credential.IDaaSTokenResponse, error) {
-	data, err := util.ReadFile(p.localHumanCachePath)
+// readLocalSession accepts only a private cache bound to this provider's full identity.
+func (p *HumanFederatedOidcTokenProvider) readLocalSession(ctx context.Context, allowLegacy bool) (*humanSessionCache, bool) {
+	if p.localHumanCachePath == "" {
+		return nil, false
+	}
+	data, err := readPrivateHumanCache(p.localHumanCachePath)
+	fromLegacy := allowLegacy && os.IsNotExist(err) && p.legacyHumanCachePath != ""
+	if fromLegacy {
+		data, err = readPrivateHumanCache(p.legacyHumanCachePath)
+	}
 	if err != nil {
-		logger.Default().Debug(ctx, "read local cache failed",
-			"event", "human.cache_read", "error", err.Error())
-		return nil, nil
+		if !os.IsNotExist(err) {
+			logger.Default().Debug(ctx, "unable to read private human session", "event", "human.cache_read")
+		}
+		return nil, false
 	}
 
-	var stored humanCredentialCache
+	var stored humanSessionCache
 	if err := json.Unmarshal(data, &stored); err != nil {
-		logger.Default().Debug(ctx, "parse local cache failed",
-			"event", "human.cache_parse", "error", err.Error())
-		return nil, nil
+		logger.Default().Debug(ctx, "parse local cache failed", "event", "human.cache_parse")
+		return nil, false
 	}
 	// Old unbound files and explicitly shared paths must never cross identities
 	// or requested scopes. Granted scope may differ from the requested set.
 	if stored.Token == nil || stored.InstanceID != p.instanceId || stored.ClientID != p.clientId ||
-		stored.TokenEndpoint != p.tokenEndpoint || stored.Scope != util.CanonicalizeScope(p.scope) {
-		return nil, nil
+		stored.TokenEndpoint != p.tokenEndpoint || stored.DeviceAuthorizationEndpoint != p.deviceAuthorizationEndpoint || stored.Scope != util.CanonicalizeScope(p.scope) {
+		return nil, false
 	}
 	localToken := stored.Token
 
-	if localToken.GetAccessToken() == "" {
+	if err := localToken.ValidateLocalToken(); err != nil {
+		logger.Default().Debug(ctx, "invalid local session token", "event", "human.cache_parse")
+		return nil, false
+	}
+
+	if stored.SessionID == "" && localToken.RefreshToken != "" {
+		// Readers of a pre-lineage file must agree on its first rotation.
+		digest := sha256.Sum256([]byte(localToken.RefreshToken))
+		stored.SessionID = hex.EncodeToString(digest[:])
+	}
+	return &stored, fromLegacy
+}
+
+func (p *HumanFederatedOidcTokenProvider) persistNewSession(ctx context.Context, token *credential.IDaaSTokenResponse) {
+	p.sessionID = uuid.NewString()
+	p.writeToLocalCache(ctx, token)
+}
+
+func (p *HumanFederatedOidcTokenProvider) tryReuseLocalCache(ctx context.Context) (*credential.IDaaSTokenResponse, error) {
+	session, fromLegacy := p.readLocalSession(ctx, true)
+	if session == nil {
 		return nil, nil
 	}
-
-	// 缺少 received_at 字段的缓存文件(旧版本写入),UnmarshalJSON 会将其设为 time.Now(),
-	// 使一个 30 分钟前收到、TTL 1h 的过期 token 被当作"刚收到、还有 1h 有效"。
-	// 检测原始 JSON 是否含 received_at:缺失则将 ReceivedAt 清零,WillSoonExpire 会
-	// 判定 token 已过期(expiryTime = epoch + TTL,远早于 thresholdTime),强制刷新。
-	if !bytes.Contains(data, []byte(`"received_at"`)) {
-		localToken.ReceivedAt = time.Time{}
+	p.sessionID = session.SessionID
+	localToken := session.Token
+	if fromLegacy {
+		p.writeSessionIf(ctx, localToken, func() bool {
+			_, err := os.Lstat(p.localHumanCachePath)
+			return os.IsNotExist(err)
+		})
 	}
-
-	// 检查是否即将过期（提前 1/3 过期时间认为即将过期）
-	thresholdSeconds := localToken.ExpiresIn / 3
-	if !localToken.WillSoonExpire(thresholdSeconds) {
-		return localToken, nil
+	if fresh := freshHumanCacheToken(localToken); fresh != nil {
+		return fresh, nil
 	}
-
-	refreshToken := localToken.GetRefreshToken()
-	if refreshToken == "" {
+	if localToken.RefreshToken == "" {
 		return nil, nil
 	}
-
-	tokenResponse, err := p.refreshToken(ctx, refreshToken)
+	token, err := p.refreshSession(ctx, localToken)
 	if err != nil {
-		// 区分 invalid_grant 与瞬时错误,与 lastToken 分支策略一致:
-		// - invalid_grant: token 确认失效,返回 (nil, nil) 让调用方回退 device flow;
-		// - 瞬时错误(网络/5xx/cancel): 返回 (nil, err) 让调用方传播,不回退 device flow。
 		if isInvalidGrantError(err) {
 			logger.Default().Debug(ctx, "cached refresh token invalid (invalid_grant)",
 				"event", "human.cache_refresh", "error_code", "invalid_grant")
@@ -475,58 +452,151 @@ func (p *HumanFederatedOidcTokenProvider) tryReuseLocalCache(ctx context.Context
 			"event", "human.cache_refresh", "error_class", "refresh_failed")
 		return nil, err
 	}
-
-	// 若服务端在 refresh 响应中省略了 refresh_token(新 token 的
-	// RefreshToken 为空),保留/复用磁盘缓存中的旧 refresh_token,避免下次刷新
-	// 因 refresh_token 为空而回退到 device flow。
-	if tokenResponse.RefreshToken == "" {
-		tokenResponse.RefreshToken = localToken.RefreshToken
-	}
-
 	logger.Default().Info(ctx, "token refresh time",
 		"event", "human.token_refresh", "timestamp", cache.GetClock().Now().UnixMilli())
+	return token, nil
+}
 
-	p.writeToLocalCache(tokenResponse)
-	return tokenResponse, nil
+func freshHumanCacheToken(token *credential.IDaaSTokenResponse) *credential.IDaaSTokenResponse {
+	if token.ReceivedAt.IsZero() {
+		return nil
+	}
+	normalized := token.Clone()
+	if err := normalized.Normalize(token.ReceivedAt, cache.GetClock().Now()); err != nil ||
+		normalized.WillSoonExpire(normalized.ExpiresIn/3) {
+		return nil
+	}
+	return normalized
+}
+
+// Another process may already have rotated the rejected refresh token. Re-read
+// the bound cache once; a second rejection follows the normal login path.
+func (p *HumanFederatedOidcTokenProvider) refreshSession(ctx context.Context, expected *credential.IDaaSTokenResponse) (*credential.IDaaSTokenResponse, error) {
+	refreshToken := expected.RefreshToken
+	token, err := p.refreshToken(ctx, refreshToken)
+	if isInvalidGrantError(err) {
+		session, _ := p.readLocalSession(ctx, false)
+		if session == nil || p.sessionID == "" || session.SessionID != p.sessionID {
+			return nil, err
+		}
+		localToken := session.Token
+		if localToken.RefreshToken == "" || localToken.RefreshToken == refreshToken {
+			return nil, err
+		}
+		if fresh := freshHumanCacheToken(localToken); fresh != nil {
+			return fresh, nil
+		}
+		expected = localToken
+		refreshToken = localToken.RefreshToken
+		token, err = p.refreshToken(ctx, refreshToken)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if token.RefreshToken == "" {
+		token.RefreshToken = refreshToken
+	}
+	p.writeSessionIf(ctx, token, func() bool {
+		current, _ := p.readLocalSession(ctx, false)
+		if current == nil || current.SessionID != p.sessionID || current.Token.RefreshToken != expected.RefreshToken {
+			return false
+		}
+		return token.RefreshToken != expected.RefreshToken ||
+			(current.Token.AccessToken == expected.AccessToken &&
+				current.Token.ExpirationTime().Unix() == expected.ExpirationTime().Unix())
+	})
+	return token, nil
 }
 
 // getTokenWithDeviceAuthorization 通过 Device Code 流程获取令牌 (ctx 透传)
 func (p *HumanFederatedOidcTokenProvider) getTokenWithDeviceAuthorization(ctx context.Context) (*credential.IDaaSTokenResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	handler := p.userCodeHandler
+	if handler == nil {
+		handler = deviceprompt.ForTerminal(os.Stdout)
+		if handler == nil {
+			return nil, sdkerrors.NewCredentialError(constants.DeviceAuthorizationInteractionRequired, "device authorization requires an interactive terminal or WithUserCodeHandler", nil)
+		}
+	}
+	requestedAt := cache.GetClock().Now()
+	flowCtx, cancelFlow := context.WithTimeout(ctx, MaxWaitIntervalSeconds*time.Second)
+	defer cancelFlow()
 	deviceCodeResponse, err := p.oauth2Util.GetDeviceCodeWithContext(
-		ctx,
+		flowCtx,
 		p.deviceAuthorizationEndpoint,
 		p.clientId,
 		p.scope,
 	)
+	if flowCtx.Err() != nil {
+		return nil, deviceAuthorizationStopped(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	// user_code 与 verification URL 走宿主 handler,
-	// 不进结构化日志。user_code 是 RFC 8628 一次性展示码(短生命周期、设计上
-	// 人类可见),非长生命周期凭证;但它一旦进入持久化集中式日志,可被他人抢在
-	// 合法用户前完成 device 授权。故 SDK 仅记录"已收到 device code、请在浏览器/
-	// 终端完成"的非 code 消息,把 URI/code 本体交给 handler(默认 stdout 打印,
-	// 服务端集成注入 handler 覆盖)。
-	//
-	// verification_uri_complete 优先(内嵌 user_code 免手输);缺失时退化到
-	// bare verification_uri + user_code(用户手输)。两种情况都把 user_code 透传给
-	// handler,handler 决定是否打印/渲染/打开浏览器(库边界 side-effect 由宿主决定,
-	// SDK 自身不主动调 OpenBrowser —— 与原实现相比,这里删掉了 SDK 的 OpenBrowser 调用,
-	// 把"是否打开浏览器"的责任交给 handler)。
+	if deviceCodeResponse == nil || deviceCodeResponse.DeviceCode == "" ||
+		deviceCodeResponse.Interval < 0 || deviceCodeResponse.ExpiresIn < 0 || deviceCodeResponse.ExpiresAt < 0 {
+		return nil, sdkerrors.NewCredentialError(constants.InvalidDeviceCodeResponse, "invalid OAuth device authorization response", nil)
+	}
+	for _, value := range []string{deviceCodeResponse.DeviceCode, deviceCodeResponse.UserCode, deviceCodeResponse.VerificationURI, deviceCodeResponse.VerificationURIComplete} {
+		if strings.IndexFunc(value, func(c rune) bool { return c < 32 || c == 127 }) >= 0 {
+			return nil, sdkerrors.NewCredentialError(constants.InvalidDeviceCodeResponse, "invalid device authorization field", nil)
+		}
+	}
+	for _, value := range []string{deviceCodeResponse.VerificationURI, deviceCodeResponse.VerificationURIComplete} {
+		if value == "" {
+			continue
+		}
+		parsed, parseErr := url.Parse(value)
+		if parseErr != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil {
+			return nil, sdkerrors.NewCredentialError(constants.InvalidDeviceCodeResponse, "invalid device verification URI", nil)
+		}
+	}
+	if deviceCodeResponse.VerificationURIComplete == "" && (deviceCodeResponse.VerificationURI == "" || deviceCodeResponse.UserCode == "") {
+		return nil, sdkerrors.NewCredentialError(constants.InvalidDeviceCodeResponse, "missing device verification prompt", nil)
+	}
+	if deviceCodeResponse.ExpiresAt > 0 && !time.Unix(deviceCodeResponse.ExpiresAt, 0).After(cache.GetClock().Now()) {
+		return nil, sdkerrors.NewCredentialError(constants.InvalidDeviceCodeResponse, "device authorization response already expired", nil)
+	}
+
 	uri := deviceCodeResponse.VerificationURIComplete
 	if uri == "" {
 		uri = deviceCodeResponse.VerificationURI
 	}
+	deadline := resolveDeviceCodeDeadline(deviceCodeResponse.ExpiresAt, deviceCodeResponse.ExpiresIn, requestedAt)
+	pollCtx, cancelPoll := context.WithTimeout(flowCtx, deadline.Sub(cache.GetClock().Now()))
+	defer cancelPoll()
+	if pollCtx.Err() != nil {
+		return nil, deviceAuthorizationStopped(ctx)
+	}
 	logger.Default().Info(ctx, "device authorization code received, awaiting user completion",
 		"event", "human.device_code")
-	// 不 recover handler(:宿主回调 panic 属宿主责任,库边界不吞);
-	// handler 默认 util.PrintUserCode(CLI),nil 仅出现在测试/未初始化路径 ——
-	// 此时退化为 PrintUserCode 保证用户仍能看到 code。
-	if p.userCodeHandler != nil {
-		p.userCodeHandler(uri, deviceCodeResponse.UserCode)
-	} else {
-		util.PrintUserCode(uri, deviceCodeResponse.UserCode)
+	if !p.promptMu.TryLock() {
+		return nil, sdkerrors.NewCredentialError("DeviceAuthorizationPromptBusy", "previous device prompt is still active", nil)
+	}
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		defer func() {
+			if recover() != nil {
+				err = sdkerrors.NewCredentialError("DeviceAuthorizationPromptFailed", "device prompt failed", nil)
+			}
+			p.promptMu.Unlock()
+			done <- err
+		}()
+		if pollCtx.Err() == nil {
+			handler(uri, deviceCodeResponse.UserCode)
+		}
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			return nil, err
+		}
+	case <-pollCtx.Done():
+		return nil, deviceAuthorizationStopped(ctx)
 	}
 
 	// 轮询获取令牌。优先尊重服务端返回的 expires_at / expires_in，缺失时再使用默认等待上限。
@@ -534,14 +604,8 @@ func (p *HumanFederatedOidcTokenProvider) getTokenWithDeviceAuthorization(ctx co
 	if pollInterval <= 0 {
 		pollInterval = DefaultPollInterval
 	}
-	// 限制 IdP 返回的异常大轮询间隔。
-	if pollInterval > MaxPollInterval {
-		pollInterval = MaxPollInterval
-	}
-	deadline := resolveDeviceCodeDeadline(deviceCodeResponse.ExpiresAt, deviceCodeResponse.ExpiresIn)
-
-	for cache.GetClock().Now().Before(deadline) {
-		sleepDuration := time.Duration(pollInterval) * time.Second
+	for pollCtx.Err() == nil && cache.GetClock().Now().Before(deadline) {
+		sleepDuration := util.DurationFromSeconds(pollInterval)
 		// 用注入时钟计算剩余时间,与循环条件 cache.GetClock().Now() 同源,
 		// 避免 MockClock 注入时两者读数不一致导致 sleepDuration 计算错误(time.Until 会用真实时钟)。
 		if remaining := deadline.Sub(cache.GetClock().Now()); remaining < sleepDuration {
@@ -550,26 +614,27 @@ func (p *HumanFederatedOidcTokenProvider) getTokenWithDeviceAuthorization(ctx co
 		if sleepDuration <= 0 {
 			break
 		}
-		// 用 NewTimer + 显式 Stop 替代 time.After。
-		// time.After 在 select 选中 ctx.Done() 分支时会泄漏 timer 直到 sleepDuration
-		// 到期才被 GC(device code 轮询每轮最长 5s,用户取消后该 timer 仍占底层计时器
-		// 槽位至到期);NewTimer + Stop 在 ctx.Done() 分支立即释放,避免长轮询取消
-		// 时累积泄漏的 timer。Stop 返回 false 表示 timer 已 fire(C 已有数据),
-		// 此处无需 Drain —— 选中 ctx.Done() 即 return,C 无人读,GC 回收即可。
+		// Stop the pending poll timer when the operation is canceled.
 		timer := time.NewTimer(sleepDuration)
 		select {
 		case <-timer.C:
-		case <-ctx.Done():
+		case <-pollCtx.Done():
 			timer.Stop()
-			return nil, ctx.Err()
+			return nil, deviceAuthorizationStopped(ctx)
 		}
 
+		if !cache.GetClock().Now().Before(deadline) {
+			break
+		}
 		token, err := p.oauth2Util.GetTokenByDeviceCodeWithContext(
-			ctx,
+			pollCtx,
 			p.tokenEndpoint,
 			p.clientId,
 			deviceCodeResponse.DeviceCode,
 		)
+		if pollCtx.Err() != nil || !cache.GetClock().Now().Before(deadline) {
+			return nil, deviceAuthorizationStopped(ctx)
+		}
 		if err != nil {
 			// 优先识别 OAuth2 标准 error code（RFC 8628）：
 			// authorization_pending → 用户尚未完成授权，继续 poll
@@ -577,17 +642,12 @@ func (p *HumanFederatedOidcTokenProvider) getTokenWithDeviceAuthorization(ctx co
 			// access_denied → 用户拒绝授权，立即终止
 			// expired_token → device_code 已过期，立即终止
 			// 其它 OAuth2 错误 → 立即抛出
-			var oauth2Err *sdkerrors.OAuth2Error
-			if errors.As(err, &oauth2Err) {
+			if oauth2Err := oauthClientError(err); oauth2Err != nil {
 				switch oauth2Err.OAuthCode {
 				case "authorization_pending":
 					continue
 				case "slow_down":
 					pollInterval += 5
-					// 多次 slow_down 累加仍受轮询间隔上限约束。
-					if pollInterval > MaxPollInterval {
-						pollInterval = MaxPollInterval
-					}
 					continue
 				case "access_denied", "expired_token":
 					return nil, sdkerrors.NewClientError(
@@ -599,22 +659,7 @@ func (p *HumanFederatedOidcTokenProvider) getTokenWithDeviceAuthorization(ctx co
 					return nil, err
 				}
 			}
-			// 任意 HTTP 400 不视为 authorization_pending 继续轮询,否则会
-			// 掩盖 invalid_client/invalid_request 等应当立即终止的错误(非标 body
-			// 无法解析出 OAuth2Error,走到这里时已确认不是标准 OAuth2 响应)。
-			// 仅当 400 响应体明确含 "pending" 时才继续轮询(兼容非标 pending 响应);
-			// 否则返回错误让调用方感知真实失败原因。
-			var httpErr *sdkerrors.HttpError
-			if errors.As(err, &httpErr) && httpErr.StatusCode == 400 {
-				diagnostic := httpErr.RawBody
-				if diagnostic == "" {
-					// Custom clients may construct HttpError directly.
-					diagnostic = httpErr.ErrorMessage()
-				}
-				if strings.Contains(strings.ToLower(diagnostic), "pending") {
-					continue
-				}
-			}
+
 			return nil, err
 		}
 
@@ -623,40 +668,37 @@ func (p *HumanFederatedOidcTokenProvider) getTokenWithDeviceAuthorization(ctx co
 		}
 	}
 
-	return nil, sdkerrors.NewClientError(constants.DeviceCodeTimeout, "waiting for token timeout", nil)
+	return nil, deviceAuthorizationStopped(ctx)
 }
 
-// resolveDeviceCodeDeadline 计算 device flow 轮询截止时间。
-//
-// 优先级：服务端绝对过期时间 expires_at > 相对过期时间 expires_in > 默认上限。
-// expires_at 必须晚于当前时间才采用，否则（时钟漂移 / 服务端异常返回过去的时间戳）
-// 直接使用会导致一次轮询都不进入就立即超时，因此回退到 expires_in 或默认上限。
-//
-// expires_in 是 IdP 可控的 int64,直接做 time.Duration(expiresIn)*time.Second
-// 在超大值(>~3.17e9 秒)时会溢出回绕为负值,使 deadline 落到过去 → 一次轮询都不进入。
-// 这里用 util.DurationFromSeconds 钳位换算,并对 expires_in / expires_at 两条路径
-// 都施加 MaxWaitIntervalSeconds 上限:device flow 是交互式流程,等待超过 180s 无意义,
-// 服务端即便返回超长过期时间也不应让用户空等。
-func resolveDeviceCodeDeadline(expiresAt, expiresIn int64) time.Time {
-	now := cache.GetClock().Now()
-	maxDeadline := now.Add(MaxWaitIntervalSeconds * time.Second)
-	if expiresAt > 0 {
-		deadline := time.Unix(expiresAt, 0)
-		if deadline.After(now) {
-			if deadline.After(maxDeadline) {
-				return maxDeadline
-			}
-			return deadline
-		}
+func deviceAuthorizationStopped(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	return sdkerrors.NewClientError(constants.DeviceCodeTimeout, "waiting for token timeout", nil)
+}
+
+// resolveDeviceCodeDeadline uses the earliest relative, absolute and 180-second
+// deadline, including time spent obtaining the authorization response.
+func resolveDeviceCodeDeadline(expiresAt, expiresIn int64, requested ...time.Time) time.Time {
+	start := cache.GetClock().Now()
+	if len(requested) > 0 {
+		start = requested[0]
+	}
+	deadline := start.Add(MaxWaitIntervalSeconds * time.Second)
 	if expiresIn > 0 {
-		deadline := now.Add(util.DurationFromSeconds(expiresIn))
-		if deadline.After(maxDeadline) {
-			return maxDeadline
+		relative := start.Add(util.DurationFromSeconds(expiresIn))
+		if relative.Before(deadline) {
+			deadline = relative
 		}
-		return deadline
 	}
-	return maxDeadline
+	if expiresAt > 0 {
+		absolute := time.Unix(expiresAt, 0)
+		if absolute.Before(deadline) {
+			deadline = absolute
+		}
+	}
+	return deadline
 }
 
 // isInvalidGrantError 判断错误是否表示 refresh_token 已失效。
@@ -665,11 +707,20 @@ func resolveDeviceCodeDeadline(expiresAt, expiresIn int64) time.Time {
 // (RFC 6749)。这类错误意味着继续重试 refresh 不会成功,应回退到 device flow
 // 让用户重新授权;而网络抖动 / 5xx 等瞬时错误不应触发回退,避免强迫用户重新扫码。
 func isInvalidGrantError(err error) bool {
-	var oauth2Err *sdkerrors.OAuth2Error
-	if errors.As(err, &oauth2Err) {
-		return oauth2Err.OAuthCode == "invalid_grant"
+	oauth2Err := oauthClientError(err)
+	return oauth2Err != nil && oauth2Err.OAuthCode == "invalid_grant"
+}
+
+func oauthClientError(err error) *sdkerrors.OAuth2Error {
+	var serverErr *sdkerrors.ServerError
+	if errors.As(err, &serverErr) {
+		return nil
 	}
-	return false
+	var oauth2Err *sdkerrors.OAuth2Error
+	if errors.As(err, &oauth2Err) && oauth2Err.HTTPStatus >= 400 && oauth2Err.HTTPStatus < 500 {
+		return oauth2Err
+	}
+	return nil
 }
 
 // refreshToken 通过 refresh_token 刷新令牌 (ctx 透传)
@@ -680,43 +731,6 @@ func (p *HumanFederatedOidcTokenProvider) refreshToken(ctx context.Context, refr
 		p.clientId,
 		refreshToken,
 	)
-}
-
-// humanCredentialCache binds persisted credentials to their request context.
-// Legacy token-only files are ignored because their ownership is ambiguous.
-type humanCredentialCache struct {
-	InstanceID    string                         `json:"instance_id"`
-	ClientID      string                         `json:"client_id"`
-	TokenEndpoint string                         `json:"token_endpoint"`
-	Scope         string                         `json:"requested_scope"`
-	Token         *credential.IDaaSTokenResponse `json:"token"`
-}
-
-// writeToLocalCache 写入本地缓存
-func (p *HumanFederatedOidcTokenProvider) writeToLocalCache(token *credential.IDaaSTokenResponse) {
-	data, err := json.Marshal(humanCredentialCache{
-		InstanceID: p.instanceId, ClientID: p.clientId, TokenEndpoint: p.tokenEndpoint,
-		Scope: util.CanonicalizeScope(p.scope), Token: token,
-	})
-	if err != nil {
-		logger.Default().Warn(context.Background(), "marshal token failed",
-			"event", "human.cache_write", "error", err.Error())
-		return
-	}
-
-	// 确保目录存在；使用 0700（drwx------），仅当前用户可访问，
-	// 防止同机器其他账号通过 ls 枚举或读取目录下的 token 文件。
-	cacheDir := filepath.Dir(p.localHumanCachePath)
-	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
-		logger.Default().Warn(context.Background(), "create cache directory failed",
-			"event", "human.cache_write", "error", err.Error())
-		return
-	}
-
-	if err := util.WriteFile(p.localHumanCachePath, data); err != nil {
-		logger.Default().Warn(context.Background(), "write local cache failed",
-			"event", "human.cache_write", "error", err.Error())
-	}
 }
 
 // GetClientId 获取 Client ID

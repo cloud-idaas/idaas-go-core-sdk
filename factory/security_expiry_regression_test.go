@@ -145,10 +145,13 @@ func TestTokenCacheReusesEarlierAbsoluteExpiry(t *testing.T) {
 					cfg.AuthnConfiguration.HumanAuthenticateClientId = "human-example"
 					cfg.DeviceAuthorizationEndpoint = "https://example.test/device"
 					path := filepath.Join(t.TempDir(), "human.json")
+					if err := os.Chmod(filepath.Dir(path), 0o700); err != nil {
+						t.Fatal(err)
+					}
 					past := time.Now().Add(-time.Hour).Unix()
 					data, err := json.Marshal(map[string]interface{}{
 						"instance_id": cfg.InstanceId, "client_id": "human-example",
-						"token_endpoint": cfg.TokenEndpoint, "requested_scope": cfg.Scope,
+						"token_endpoint": cfg.TokenEndpoint, "device_authorization_endpoint": cfg.DeviceAuthorizationEndpoint, "requested_scope": cfg.Scope,
 						"token": map[string]interface{}{
 							"access_token": "expired-synthetic", "refresh_token": "synthetic-refresh",
 							"token_type": "Bearer", "expires_in": 1, "expires_at": past, "received_at": past,

@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+
+	"github.com/cloud-idaas/idaas-go-core-sdk/internal/deviceprompt"
 )
 
 // allowedBrowserSchemes 是 OpenBrowser 允许打开的 URL scheme 白名单。
@@ -27,35 +29,15 @@ var allowedBrowserSchemes = map[string]struct{}{
 // 可选地调 OpenBrowser 打开浏览器(库边界 side-effect 由宿主决定,SDK 自身不主动打开)。
 type UserCodeHandler func(verificationURI, userCode string)
 
-// PrintUserCode 是 Device Code 流程的默认 user_code 展示回调:
-// 把 verification URI 与 user_code 打印到 stdout(CLI 约定通道),供最终用户在另一
-// 设备完成授权。user_code 是 RFC 8628 一次性短码(设计上人类可见),走 stdout
-// 而非结构化日志,避免进入持久化集中式日志后被他人抢在合法用户前完成授权。
-//
-// 服务端集成(无终端)必须注入自定义 handler 覆盖默认行为(README 声明此宿主义务)。
-// 库写 stdout 属 side-effect:默认 stdout 是 CLI 约定通道,服务端必须覆盖。
+// PrintUserCode displays the verification URI and user code only on an interactive stdout.
 func PrintUserCode(verificationURI, userCode string) {
-	if verificationURI != "" {
-		fmt.Fprintln(os.Stdout, "To complete authentication, open this URL:", verificationURI)
-	}
-	if userCode != "" {
-		// "If prompted" 覆盖两种情况:verification_uri_complete 已内嵌 code(浏览器自动填,
-		// 此行冗余但无害)与 bare verification_uri(需手输,此行必需)。
-		fmt.Fprintln(os.Stdout, "If prompted, enter this code:", userCode)
+	if prompt := deviceprompt.ForTerminal(os.Stdout); prompt != nil {
+		prompt(verificationURI, userCode)
 	}
 }
 
-// OpenBrowser 打开浏览器，用于 Device Code 流程。
-//
-// 入参 url 通常来自 IdP 在 device authorization 响应里返回的
-// verification_uri_complete;若 IdP 被攻陷或响应被篡改,该 url 可能是
-// file://、javascript: 等危险 scheme,原样交给 xdg-open/open 会执行非预期
-// 内容。因此入口先做 scheme 白名单校验,仅放行 http/https。
-//
-// 失败时返回错误，并把 stderr 内容写入 log 以便排查（cmd.Start 默认
-// 只会返回 "exec: xxx: executable file not found"，丢失了真正的 stderr 上下文）。
-// 启动成功后异步回收子进程，不等待浏览器关闭；启动后的退出状态不通过
-// 此返回值报告，子进程输出也不会写入 SDK 日志。
+// OpenBrowser starts the browser opener for an HTTP or HTTPS URL.
+// It reports URL validation and startup errors and reaps the child asynchronously.
 func OpenBrowser(rawURL string) error {
 	// 空 URL 直接拒绝,避免把空串交给 shell 造成歧义。
 	if rawURL == "" {

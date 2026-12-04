@@ -30,6 +30,8 @@ const (
 	// 库无法判定"是否生产",故以 opt-in 硬拒 hook 形式给到生产宿主;默认不启用(零回归)。
 	// Experimental:beta 阶段接入;GA 前若 enforcement 模型调整会变更。
 	InsecureTLSDisallowed = "InsecureTLSDisallowed"
+	// HumanTlsVerificationRequired indicates that HUMAN authentication requires verified HTTPS.
+	HumanTlsVerificationRequired = "HumanTlsVerificationRequired"
 )
 
 // 认证材料类错误码
@@ -174,8 +176,10 @@ const (
 	// 顶层 recover 捕获到 panic 时写入的错误码。缓存类。
 	// 使用固定错误消息；不格式化或记录可能含凭据的 recovered 值。
 	// Experimental:beta 阶段接入;recover 语义对齐"所有 goroutine 须 recover"。
-	RefreshPanicRecovered = "RefreshPanicRecovered"
-	DeviceCodeTimeout     = "DeviceCodeTimeout"
+	RefreshPanicRecovered                  = "RefreshPanicRecovered"
+	DeviceCodeTimeout                      = "DeviceCodeTimeout"
+	DeviceAuthorizationInteractionRequired = "DeviceAuthorizationInteractionRequired"
+	InvalidDeviceCodeResponse              = "InvalidDeviceCodeResponse"
 )
 
 // 并发类错误码

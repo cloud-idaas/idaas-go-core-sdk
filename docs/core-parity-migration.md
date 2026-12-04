@@ -35,12 +35,14 @@ See [CHANGELOG](../CHANGELOG.md#breaking-changes) for earlier unreleased API mig
 ## Initialization and scope
 
 - File and object configuration share enum normalization and validation. The factory uses a copy.
-- `scope` is required: space-separated `audience|permission` items with one audience.
-  Equivalent sets share a provider/cache; different sets and `.all` remain separate.
-- Machine initialization and first acquisition for a new scope fetch a valid token synchronously.
-  Concurrent callers share the fetch; failures remain retryable.
-- HUMAN login starts on credential acquisition. Its disk cache is bound to instance, client,
-  token endpoint and requested scope. Legacy unbound caches require one fresh authorization.
+- `scope` is required. CLIENT and federated HUMAN use space-separated `audience|permission` items for one audience.
+  Equivalent sets share a provider and cache. Different sets and `.all` remain separate.
+  Standalone HUMAN accepts OAuth scopes such as `openid offline_access`.
+- CLIENT and federated HUMAN fetch the default application token synchronously during initialization.
+  First acquisition for a new scope also fetches synchronously. Concurrent callers share the fetch, and failures remain retryable.
+- Standalone HUMAN starts device authorization on credential acquisition when needed. Federated HUMAN can
+  prompt during initialization. Both modes bind the human session cache to the instance, human client, token
+  endpoint, device authorization endpoint and requested human scope. Legacy unbound caches require fresh authorization.
 
 Explicit `config.NewConfigReader().LoadFromEnv()` uses these variables:
 
@@ -63,8 +65,9 @@ Federation, PCA and plugin configuration should use a file or configuration obje
   to seconds. Processing time consumes lifetime; normalization and copying never extend it.
 - Each acquisition returns a response snapshot. ID Token, Refresh Token, returned scope and issued type remain available.
 - Core caches prefetch, share refresh work and reject expired tokens at delivery. In the shared-refresh
-  waiting phase, `LENIENT` may fall back to a still-valid token after failure; `STRICT` returns the failure.
-  During prefetch, both policies may continue delivering valid tokens after a background failure.
+  waiting phase, `LENIENT` may fall back to a still-valid token after failure. `STRICT` returns the failure.
+  During prefetch, both policies may continue delivering valid tokens after a transient failure.
+  A definitive HUMAN federation refusal discards the cached application token for the affected scope in both policies, including during prefetch.
 
 Legacy policy aliases:
 

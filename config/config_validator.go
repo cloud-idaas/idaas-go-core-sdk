@@ -76,7 +76,7 @@ func (v *ConfigValidator) ValidateWithSources(config *IDaaSClientConfig, customO
 
 	// 验证 scope 格式 (ValidateScope 接入校验链)
 	// 默认 scope 必填；调用方可通过 ByScope 请求其他独立集合。
-	if err := util.ValidateScope(config.Scope); err != nil {
+	if err := ValidateCredentialScope(config, config.Scope); err != nil {
 		return err
 	}
 	config.Scope = util.CanonicalizeScope(config.Scope)
@@ -96,22 +96,31 @@ func (v *ConfigValidator) ValidateWithSources(config *IDaaSClientConfig, customO
 	}
 
 	if identityType == enums.AuthenticationIdentityHuman {
-		// HUMAN 走 RFC 8628 device code 流程，deviceAuthorizationEndpoint 是唯一入口，
-		// 必须在 init 阶段拦截，而不是等到首次取凭证（预热失败只打 WARN）才暴露。
-		// humanAuthenticateClientId 留空时回落 DefaultHumanAuthenticateClientId，此处不强制。
+		if config.AllowInsecureEndpoint || (config.HttpConfiguration != nil && config.HttpConfiguration.UnsafeIgnoreSSLCert) {
+			return errors.NewConfigError(constants.HumanTlsVerificationRequired, "HUMAN authentication requires verified HTTPS", nil)
+		}
+		// Keep the verified device endpoint in the HUMAN configuration contract.
 		if strings.TrimSpace(config.DeviceAuthorizationEndpoint) == "" {
 			return errors.NewConfigError(constants.DeviceAuthorizationEndpointNotFound, "deviceAuthorizationEndpoint is required for HUMAN identityType", nil)
 		}
-		// device code 是公共客户端流程，不做客户端认证，authnMethod 不需要设置（与 Java/Python 对齐）。
-		// 若显式设置了，仍按对应方式校验字段，避免错误配置被静默吞掉。
-		if config.AuthnConfiguration.AuthnMethod == "" {
-			// 跳过 authnMethod 校验,但仍需执行 staleValueBehavior 和 HTTP 配置等
-			// 通用校验,否则非法值(如 "INVALID")会绕过校验进入运行时,
-			// 在 supplier 无 default 分支时返回过期 token 当成功。
+		switch config.AuthnConfiguration.AuthnMethod {
+		case "":
 			if err := validateStaleValueBehavior(config.StaleValueBehavior); err != nil {
 				return err
 			}
 			return validateHttpConfiguration(config.HttpConfiguration)
+		case enums.TokenAuthnMethodOidc:
+			if config.AuthnConfiguration.HumanAuthenticateClientId == "" {
+				config.AuthnConfiguration.HumanAuthenticateClientId = constants.DefaultHumanAuthenticateClientId
+			}
+			if config.AuthnConfiguration.ClientDeployEnvironment != enums.ClientDeployEnvironmentComputer {
+				return errors.NewConfigError(constants.UnsupportedClientDeployEnvironment, "HUMAN OIDC federation requires COMPUTER", nil)
+			}
+			if strings.TrimSpace(config.AuthnConfiguration.HumanAuthenticateClientId) == "" {
+				return errors.NewConfigError(humanClientIDEmpty, "humanAuthenticateClientId is required for federation", nil)
+			}
+		default:
+			return errors.NewConfigError(constants.UnsupportedAuthenticationMethod, "HUMAN requires OIDC federation or an omitted authnMethod for device login", nil)
 		}
 	}
 
@@ -289,9 +298,8 @@ func normalizeTrimmedFields(c *IDaaSClientConfig) {
 
 // validateHttpsUrl 校验字符串是否为合法的 **https** 绝对 URL（必须含 scheme 与 host）。
 // 强制 https：endpoint 承载 OAuth2 凭证交换，明文 http 会让 client_secret/access_token
-// 在链路裸奔。正常链路由 util.NormalizeEndpoint 在 factory 阶段把裸 host 补全为 https://、
-// http:// 提升为 https://（与 Java/Python 对齐）；本函数对未经归一化的裸 host 也拒绝，作为
-// 纵深防御。allowInsecure=true 时接受 http:// 仅限本地联调（factory 每次 init 打 WARN），
+// 在链路上泄露。NormalizeEndpoints 为裸 host 补全 https://。HUMAN 保留显式
+// http:// 并禁止 allowInsecureEndpoint。其他身份启用 allowInsecure 时才接受 http://，
 // 非 http/https 的 scheme 一律拒绝。
 func validateHttpsUrl(field, raw string, allowInsecure bool) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
@@ -385,7 +393,7 @@ func validateOidcDeployEnvironment(config *IDaaSClientConfig) error {
 	// 否则错误只会在运行时 fetchOidcToken 暴露,延迟排查。
 	// KUBERNETES 有 K8sServiceAccountTokenPath 默认回落,不在此检查。
 	// GOOGLE_VM / AZURE_VM 使用元数据服务,不需要 token 文件。
-	if deployEnv == enums.ClientDeployEnvironmentComputer {
+	if deployEnv == enums.ClientDeployEnvironmentComputer && config.AuthnConfiguration.IdentityType != enums.AuthenticationIdentityHuman {
 		// 用 TrimSpace 拦截纯空白值:空白字符串通过 == "" 检查,但
 		// fetchOidcToken 后续会用空白路径读文件。
 		if strings.TrimSpace(config.AuthnConfiguration.OidcTokenFilePath) == "" &&

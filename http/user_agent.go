@@ -184,6 +184,14 @@ func (c *userAgentClient) Get(rawURL string, headers map[string]string) (*domain
 func (c *userAgentClient) Post(rawURL string, headers map[string]string, body interface{}) (*domain.HttpResponse, error) {
 	return c.Execute(&domain.HttpRequest{Method: enums.HttpMethodPost, URL: rawURL, Headers: headers, Body: body, ContentType: enums.ContentTypeJson})
 }
+
+func (c *userAgentClient) RequireVerifiedTLS() error {
+	if client, ok := c.delegate.(interface{ RequireVerifiedTLS() error }); ok {
+		return client.RequireVerifiedTLS()
+	}
+	return nil
+}
+
 func (c *userAgentClient) CloseIdleConnections() {
 	if closer, ok := c.delegate.(ResourceCloser); ok {
 		closer.CloseIdleConnections()

@@ -285,6 +285,7 @@ func TestCreateHumanProvider_Success(t *testing.T) {
 
 	cfg := validTestConfig()
 	cfg.AuthnConfiguration.IdentityType = enums.AuthenticationIdentityHuman
+	cfg.AuthnConfiguration.AuthnMethod = ""
 	cfg.DeviceAuthorizationEndpoint = "https://example.com/device_auth"
 	f := GetInstance()
 	if err := f.Initialize(cfg); err != nil {
@@ -311,6 +312,7 @@ func TestCreateHumanProvider_MissingDeviceAuthEndpoint(t *testing.T) {
 
 	cfg := validTestConfig()
 	cfg.AuthnConfiguration.IdentityType = enums.AuthenticationIdentityHuman
+	cfg.AuthnConfiguration.AuthnMethod = ""
 	cfg.DeviceAuthorizationEndpoint = ""
 	f := GetInstance()
 	if err := f.Initialize(cfg); !errors.HasCode(err, constants.DeviceAuthorizationEndpointNotFound) {

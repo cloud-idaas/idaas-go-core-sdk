@@ -23,7 +23,7 @@
 
 ## 环境要求
 
-Go 1.18 及以上。仓库样例和可选 slog 适配器需要 Go 1.21。
+Go 1.18 及以上。常规样例和可选 slog 适配器需要 Go 1.21，人员联邦样例需要 Go 1.25。
 
 ## 安装 Go SDK
 
@@ -116,15 +116,15 @@ func main() {
 | --- | --- |
 | `idaasInstanceId`、`clientId` | 必填，实例和应用 ID |
 | `issuer`、`tokenEndpoint` | 必填，实例端点，使用 HTTPS |
-| `scope` | 必填，空格分隔的 `audience\|permission`，仅支持一个 audience；`audience\|.all` 请求该 client 在此 audience 下已获授权的全部权限 |
+| `scope` | 必填。CLIENT 和 HUMAN 联邦使用空格分隔的 `audience\|permission`，各项属于同一个 audience。独立 HUMAN 使用 OAuth scope，例如 `openid offline_access`。 |
 | `authnConfiguration` | 必填，`identityType` 默认为 `CLIENT` |
 | `deviceAuthorizationEndpoint` | `HUMAN` 必填 |
 | `openApiEndpoint` | 仅调用 EIAM OpenAPI 的插件需要 |
 | `developerApiEndpoint` | 可选，Developer API 端点 |
 | `httpConfiguration` | 可选，`connectTimeout`/`readTimeout` 单位为毫秒，默认 5000/10000，范围 2000–60000；缺省或零值使用默认值 |
-| `failureMode` | 等待共享刷新失败时，默认 `LENIENT` 可回退仍有效的令牌，`STRICT` 返回失败；两者都不交付过期令牌 |
-| `allowInsecureEndpoint` | 默认 `false`，开启后允许显式 HTTP 端点 |
-| `httpConfiguration.unsafeIgnoreSslCert` | 默认 `false`，开启后跳过证书校验 |
+| `failureMode` | 等待共享刷新失败时，默认 `LENIENT` 可回退仍有效的令牌，`STRICT` 返回失败。两种模式均拒绝过期令牌，并在收到明确的 HUMAN 联邦拒绝时清除相应应用令牌 |
+| `allowInsecureEndpoint` | 默认 `false`。CLIENT 本地测试可开启以使用显式 HTTP 端点。HUMAN 要求为 `false`。 |
+| `httpConfiguration.unsafeIgnoreSslCert` | 默认 `false`。CLIENT 本地测试可开启以跳过证书校验。HUMAN 要求为 `false`。 |
 
 `issuer` 是 IDaaS 的令牌发行者地址；`tokenEndpoint` 是执行 OAuth 令牌请求的地址，应使用实例提供的实际值。
 同一个 scope 可以请求多项权限，例如 `api.example.com|read:file api.example.com|write:file`；
@@ -148,8 +148,9 @@ func main() {
 
 PEM 是带有 `BEGIN ...`／`END ...` 标记的文本编码。私钥环境变量支持 PEM 原文或私钥文件路径。
 PCA 的叶子证书是代表应用的证书；中间 CA 证书用于把它连接到 IDaaS 已信任的根 CA，不能用根证书替代叶子证书。
-Kubernetes OIDC 默认读取挂载的 ServiceAccount Token，也可显式配置文件来源；
-`COMPUTER` 必须设置 `oidcTokenFilePath` 或 `oidcTokenFilePathEnvVarName`。
+Kubernetes OIDC 默认读取挂载的 ServiceAccount Token，也可显式配置文件来源。
+CLIENT 在 `COMPUTER` 上使用默认 OIDC 文件源时，须设置 `oidcTokenFilePath` 或 `oidcTokenFilePathEnvVarName`。可通过 `WithOidcTokenProvider` 注入自定义来源。
+HUMAN 在 `COMPUTER` 上的 OIDC 配置见[人员联邦指南](docs/human-federation.md)。
 云环境配置及自定义凭据源见[配置与迁移说明](docs/core-parity-migration.md)。
 
 ### 人类 Device Code 登录配置示例
@@ -167,9 +168,9 @@ Device Code 用于当前程序不直接接收浏览器登录回调的场景：�
 用户在浏览器输入用户码并授权，SDK 轮询授权结果。`humanAuthenticateClientId` 指向用于人类登录的客户端；
 示例值 `iap_developer` 需要替换或确认与实际配置一致。
 
-省略 `authnMethod`，首次获取凭证时开始登录。
-默认回调把验证 URI 和用户码显示到 stdout。
-服务端集成必须在初始化前设置 `factory.GetInstance().WithUserCodeHandler(...)`。
+省略 `authnMethod`。首次获取凭据时，SDK 会在需要授权的情况下启动设备登录。
+默认提示在交互式 stdout 显示验证 URI 和用户码。
+stdout 重定向后如需设备授权，请在初始化前设置 `factory.GetInstance().WithUserCodeHandler(...)`。
 从旧的未绑定 HUMAN 磁盘缓存升级时，需要重新授权一次。
 
 ### 插件配置示例
@@ -252,3 +253,7 @@ subject 类型默认为 Access Token；scope 缺省时使用提供者的默认�
 ## 许可证
 
 [Apache License 2.0](LICENSE)。
+
+## 人员联邦本地调试
+
+配置 `HUMAN + OIDC + COMPUTER`，通过设备授权获取人员会话，再以 OIDC 断言换取目标应用凭据。人员客户端与目标应用的 clientId、scope 分开配置；会话缓存按实例和端点隔离。参见[配置、缓存迁移和启动步骤](docs/human-federation.md)。

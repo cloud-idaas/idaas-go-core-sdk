@@ -27,6 +27,7 @@ type IDaaSCredentialProviderFactory struct {
 	oidcSource     provider.OidcTokenProvider
 	pkcs7Source    provider.Pkcs7AttestedDocumentProvider
 	sourceTimeout  time.Duration
+	humanSource    *authentication.HumanFederatedOidcTokenProvider
 	config         *config.IDaaSClientConfig
 	httpClient     http.HttpClient
 	// httpClientOverride 允许外部注入自定义 HTTP client。
@@ -47,7 +48,7 @@ type IDaaSCredentialProviderFactory struct {
 	// 在 createHumanProvider 构造 HumanFederatedOidcTokenProvider
 	// 后注入;provider 收到 device code 时调它而非写日志(避免一次性展示码进入
 	// 持久化集中式日志被他人抢在合法用户前完成授权)。nil 时 provider 用默认
-	// util.PrintUserCode(CLI stdout),零回归。
+	// 默认仅在交互终端显示。
 	userCodeHandler util.UserCodeHandler
 
 	// tracePropagator 宿主注入的分布式 trace context 透传器(W3C TraceContext)。
@@ -138,18 +139,8 @@ func (f *IDaaSCredentialProviderFactory) WithTLSEnforcement() *IDaaSCredentialPr
 	return f
 }
 
-// WithUserCodeHandler 注入 Device Code 流程(RFC 8628)的 user_code 展示回调
-// 。handler 在 createHumanProvider 构造 HumanFederatedOidcTokenProvider
-// 后注入到 provider;provider 在 device authorization 收到 code 时调用 handler 把
-// verification URI 与 user_code 展示给最终用户,而非把它们写进结构化日志。
-//
-// user_code 是 RFC 8628 一次性短码(短生命周期、设计上人类可见),非长生命周期凭证,
-// 但进入持久化集中式日志后可被他人抢在合法用户前完成 device 授权。默认 util.PrintUserCode
-// (CLI 打印 stdout);服务端集成(无终端)必须注入 handler 覆盖以避免 code 走 stdout
-// 被同机其他用户读到(side-effect)。必须在 Initialize 之前调用,传入 nil 等同
-// 于不调用(使用默认 PrintUserCode)。
-//
-// Experimental:beta 阶段接入;GA 前若 device flow 展示协议调整会变更签名。
+// WithUserCodeHandler configures the device prompt before initialization. A host UI
+// is required for interactive login when stdout is redirected. A nil callback is ignored.
 func (f *IDaaSCredentialProviderFactory) WithUserCodeHandler(h util.UserCodeHandler) *IDaaSCredentialProviderFactory {
 	f.mu.Lock()
 	if h != nil {
@@ -225,6 +216,13 @@ func (f *IDaaSCredentialProviderFactory) Initialize(cfg *config.IDaaSClientConfi
 		return err
 	}
 
+	if cfg.AuthnConfiguration.IdentityType == enums.AuthenticationIdentityHuman {
+		if client, ok := httpClientOverride.(interface{ RequireVerifiedTLS() error }); ok {
+			if err := client.RequireVerifiedTLS(); err != nil {
+				return err
+			}
+		}
+	}
 	logInitializationWarnings(cfg, loggerOverride)
 
 	var httpClient http.HttpClient
@@ -284,8 +282,9 @@ func (f *IDaaSCredentialProviderFactory) Initialize(cfg *config.IDaaSClientConfi
 	f.mu.Unlock()
 	implementation.ReleasePluginConfiguration()
 	cache.SetRefreshObserverHook(f.dispatchRefreshEvent)
-	// Human authentication remains interactive and starts on explicit acquisition.
-	if cfg.AuthnConfiguration.IdentityType != enums.AuthenticationIdentityHuman {
+	// Federated HUMAN warms the target application just like CLIENT. The legacy
+	// standalone HUMAN entry remains lazy for compatibility.
+	if cfg.AuthnConfiguration.IdentityType != enums.AuthenticationIdentityHuman || cfg.AuthnConfiguration.AuthnMethod == enums.TokenAuthnMethodOidc {
 		if _, err := f.acquireCredentialProvider(cfg.Scope, true); err != nil {
 			f.failInitialization(myGen)
 			return err
@@ -313,6 +312,8 @@ func (f *IDaaSCredentialProviderFactory) Reset() {
 	httpClient := f.httpClient
 	providers := f.providers
 	exchangeProviders := f.exchangeProviders
+	humanSource := f.humanSource
+	f.humanSource = nil
 	// 清除 cache 包级观察 hook,避免 Reset 后旧 factory 实例(或新 Initialize
 	// 之前)仍向已失效的 listener 快照派发事件;Initialize 时重新安装。
 	cache.SetRefreshObserverHook(nil)
@@ -350,6 +351,9 @@ func (f *IDaaSCredentialProviderFactory) Reset() {
 	f.listenersMu.Unlock()
 	f.mu.Unlock()
 
+	if humanSource != nil {
+		closeProviderIfCloser(humanSource)
+	}
 	// 清理 HTTP transport 空闲连接。
 	if httpClient != nil {
 		if closer, ok := httpClient.(http.ResourceCloser); ok {
@@ -377,42 +381,6 @@ func closeProviderIfCloser(v interface{}) {
 	}
 	if c, ok := v.(closer); ok {
 		_ = c.Close()
-	}
-}
-
-// normalizeEndpoints 就地归一化配置中的全部 endpoint。
-func normalizeEndpoints(cfg *config.IDaaSClientConfig) {
-	// 传入 allowInsecureEndpoint，使逃生舱对文件加载的配置也生效。
-	// 之前 NormalizeEndpoint 无条件提升 http→https，导致 allowInsecureEndpoint=true
-	// + http:// 端点的组合在 validator 看到时已经是 https://，逃生舱失效。
-	allowInsecure := cfg.AllowInsecureEndpoint
-
-	fields := []struct {
-		name string
-		ptr  *string
-	}{
-		{"issuer", &cfg.IssuerEndpoint},
-		{"tokenEndpoint", &cfg.TokenEndpoint},
-		{"deviceAuthorizationEndpoint", &cfg.DeviceAuthorizationEndpoint},
-		{"developerApiEndpoint", &cfg.DeveloperApiEndpoint},
-		{"openApiEndpoint", &cfg.OpenApiEndpoint},
-	}
-	for _, f := range fields {
-		original := *f.ptr
-		normalized := util.NormalizeEndpointWithSecurity(original, allowInsecure)
-		if normalized == original {
-			continue
-		}
-		*f.ptr = normalized
-		// 仅记录 scheme://host/path,剥离 userinfo、query、fragment。
-		// URL 校验允许 userinfo 和 query;记录原始值会泄露嵌在 URL 中的凭证,
-		// 如 https://user:secret@host/token?access_token=x。
-		logger.Default().Warn(context.Background(),
-			"endpoint normalized",
-			"event", "config.normalize", "status", "success",
-			"field", f.name,
-			"from", util.SanitizeEndpointForLog(original),
-			"to", util.SanitizeEndpointForLog(normalized))
 	}
 }
 
@@ -491,7 +459,7 @@ func (f *IDaaSCredentialProviderFactory) acquireCredentialProvider(scope string,
 	if scope == "" {
 		scope = f.config.Scope
 	}
-	if err := util.ValidateScope(scope); err != nil {
+	if err := config.ValidateCredentialScope(f.config, scope); err != nil {
 		f.mu.Unlock()
 		return nil, err
 	}
@@ -525,7 +493,8 @@ func (f *IDaaSCredentialProviderFactory) acquireCredentialProvider(scope string,
 	f.mu.Unlock()
 	var created provider.IDaaSCredentialProvider
 	var err error
-	if identityType == enums.AuthenticationIdentityHuman {
+	if identityType == enums.AuthenticationIdentityHuman &&
+		(cfg.AuthnConfiguration.AuthnMethod != enums.TokenAuthnMethodOidc || oidcSource == nil) {
 		created, err = f.createHumanProvider(cfg, scope, client, baseCtx, handler)
 	} else {
 		machine := implementation.NewIDaaSMachineCredentialProviderForScope(cfg, scope, effectiveStaleValueBehavior(cfg), client)
@@ -559,6 +528,9 @@ func (f *IDaaSCredentialProviderFactory) acquireCredentialProvider(scope string,
 
 // createHumanProvider 创建人类凭证提供者
 func (f *IDaaSCredentialProviderFactory) createHumanProvider(cfg *config.IDaaSClientConfig, scope string, httpClient http.HttpClient, baseCtx context.Context, userCodeHandler util.UserCodeHandler) (provider.IDaaSCredentialProvider, error) {
+	if cfg.AuthnConfiguration.AuthnMethod == enums.TokenAuthnMethodOidc {
+		return f.createHumanFederatedProvider(cfg, scope, httpClient, baseCtx, userCodeHandler)
+	}
 	if cfg.DeviceAuthorizationEndpoint == "" {
 		return nil, errors.NewConfigError(constants.DeviceAuthorizationEndpointNotFound, "Device authorization endpoint is required for human authentication", nil)
 	}
@@ -587,10 +559,6 @@ func (f *IDaaSCredentialProviderFactory) createHumanProvider(cfg *config.IDaaSCl
 	if baseCtx != nil {
 		p.WithBaseContext(baseCtx)
 	}
-	// 注入宿主 user_code handler:device authorization 收到
-	// code 时经 handler 展示给最终用户,而非写进结构化日志。nil 时 provider
-	// 用默认 util.PrintUserCode(零回归);服务端集成注入 handler 覆盖。
-	// 入参是 RLock 内快照,避免与 WithUserCodeHandler 写竞态。
 	if userCodeHandler != nil {
 		p.WithUserCodeHandler(userCodeHandler)
 	}
@@ -651,7 +619,16 @@ func (f *IDaaSCredentialProviderFactory) createTokenExchangeProviderByScope(scop
 		// 客户端认证材料由 provider 每次请求时按 authn method 构造。
 		newProvider := implementation.NewIDaaSMachineTokenExchangeCredentialProvider(cfg, canonicalScope, httpClient)
 		f.mu.RLock()
-		newProvider.WithCredentialSources(f.oidcSource, f.pkcs7Source, f.sourceTimeout).WithLifecycleContext(f.baseCtx)
+		oidcSource, sourceTimeout := f.oidcSource, f.sourceTimeout
+		if oidcSource == nil && cfg.AuthnConfiguration.IdentityType == enums.AuthenticationIdentityHuman && cfg.AuthnConfiguration.AuthnMethod == enums.TokenAuthnMethodOidc {
+			if cfg != f.config || f.humanSource == nil {
+				f.mu.RUnlock()
+				_ = newProvider.Close()
+				return nil, factoryNotReady()
+			}
+			oidcSource, sourceTimeout = f.humanSource, humanFederationSourceTimeout
+		}
+		newProvider.WithCredentialSources(oidcSource, f.pkcs7Source, sourceTimeout).WithLifecycleContext(f.baseCtx)
 		f.mu.RUnlock()
 
 		// 锁内登记

@@ -13,6 +13,15 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
 )
 
+func privateHumanTestDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func TestHumanCacheUsesFullScopeDigest(t *testing.T) {
 	t.Setenv(constants.EnvHumanCredentialCachePathKey, "")
 	a := NewHumanFederatedOidcTokenProvider("instance", "client", "https://token.example", "https://device.example", enums.StaleValueBehaviorRefresh, "app|p67620", nil)
@@ -25,13 +34,35 @@ func TestHumanCacheUsesFullScopeDigest(t *testing.T) {
 	}
 }
 
+func TestHumanCacheUsesBothEndpointsAndDisablesPersistenceWithoutHome(t *testing.T) {
+	t.Setenv(constants.EnvHumanCredentialCachePathKey, "")
+	t.Setenv("HOME", privateHumanTestDir(t))
+	newProvider := func(token, device string) *HumanFederatedOidcTokenProvider {
+		return NewHumanFederatedOidcTokenProvider("instance", "client", token, device,
+			enums.StaleValueBehaviorRefresh, DefaultScope, nil)
+	}
+	original := newProvider("https://token.example", "https://device.example")
+	for _, candidate := range []*HumanFederatedOidcTokenProvider{
+		newProvider("https://other.example", "https://device.example"),
+		newProvider("https://token.example", "https://other.example"),
+	} {
+		if candidate.localHumanCachePath == original.localHumanCachePath {
+			t.Fatal("different endpoints have the same cache path")
+		}
+	}
+	t.Setenv("HOME", "")
+	if path := newProvider("https://token.example", "https://device.example").localHumanCachePath; path != "" {
+		t.Fatal("missing HOME selected a disk cache")
+	}
+}
+
 func TestHumanCacheBindsRequestedScopeAndIdentity(t *testing.T) {
-	t.Setenv(constants.EnvHumanCredentialCachePathKey, filepath.Join(t.TempDir(), "shared.json"))
+	t.Setenv(constants.EnvHumanCredentialCachePathKey, filepath.Join(privateHumanTestDir(t), "shared.json"))
 	writer := NewHumanFederatedOidcTokenProvider("instance", "client", "https://token.example", "https://device.example", enums.StaleValueBehaviorRefresh, "app|read app|write", nil)
 	// Granted scope can be narrower than the requested set. Cache ownership uses
 	// the requested context, without inventing or replacing the granted scope.
 	token := &credential.IDaaSTokenResponse{AccessToken: "synthetic", TokenType: "Bearer", ExpiresIn: 3600, Scope: "app|read", ReceivedAt: time.Now()}
-	writer.writeToLocalCache(token)
+	writer.writeToLocalCache(context.Background(), token)
 	for _, tt := range []struct {
 		name, instance, client, endpoint, scope string
 		want                                    bool

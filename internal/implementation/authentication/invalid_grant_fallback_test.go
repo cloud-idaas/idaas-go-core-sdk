@@ -24,12 +24,12 @@ func isRefreshGrantRequest(body interface{}) bool {
 }
 
 // TestIsInvalidGrantError 覆盖回退决策关键函数 isInvalidGrantError。
-// 该函数用 errors.As 穿透错误链查找 OAuthCode == "invalid_grant" 的 *OAuth2Error。
+// 该函数仅接受 HTTP 4xx 的 OAuth invalid_grant。
 // 复盖以下场景:
 //   - nil / 普通错误 → false
 //   - OAuth2Error(invalid_grant) → true
 //   - OAuth2Error(其他 code / 空 code) → false
-//   - ServerError 包装 OAuth2Error(invalid_grant)(5xx body 含 oauth error) → true
+//   - ServerError 包装 OAuth2Error(invalid_grant)(5xx body 含 oauth error) → false
 //   - ServerError 包装 HttpError(无 oauth body) → false
 //   - HttpError(无 cause) → false
 func TestIsInvalidGrantError(t *testing.T) {
@@ -61,7 +61,7 @@ func TestIsInvalidGrantError(t *testing.T) {
 				"invalid_grant", "OAuth2 server error: [OAuth2 invalid_grant]", 500,
 				sdkerrors.NewOAuth2Error(400, "invalid_grant", "bad refresh token", "", nil),
 			),
-			true,
+			false,
 		},
 		{
 			"ServerError wrapping HttpError (no oauth body)",

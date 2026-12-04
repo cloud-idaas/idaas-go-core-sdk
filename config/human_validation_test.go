@@ -2,6 +2,9 @@ package config
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
@@ -54,7 +57,7 @@ func TestValidate_Human_WithoutAuthnMethod_Passes(t *testing.T) {
 	}
 }
 
-// humanAuthenticateClientId 留空时由 factory 回落默认值，不应在校验阶段拦截。
+// An omitted personnel client ID uses the default device-authorization client.
 func TestValidate_Human_WithoutHumanClientId_Passes(t *testing.T) {
 	cfg := humanBaseConfig(t)
 	cfg.AuthnConfiguration.HumanAuthenticateClientId = ""
@@ -81,11 +84,19 @@ func TestValidate_Human_WithAuthnMethod_MissingDeviceAuthorizationEndpoint_Fails
 	assertCode(t, NewConfigValidator().Validate(cfg), constants.DeviceAuthorizationEndpointNotFound)
 }
 
-// HUMAN 显式设置了 authnMethod 时仍按对应方式校验字段，错误配置不能被静默吞掉。
-func TestValidate_Human_WithIncompleteAuthnMethod_Fails(t *testing.T) {
-	cfg := humanBaseConfig(t)
-	cfg.AuthnConfiguration.AuthnMethod = enums.TokenAuthnMethodClientSecretPost
-	assertCode(t, NewConfigValidator().Validate(cfg), constants.ClientSecretEnvVarNameNotFound)
+func TestValidate_HumanRejectsMachineMethods(t *testing.T) {
+	for _, method := range []enums.TokenAuthnMethod{
+		enums.TokenAuthnMethodClientSecretPost, enums.TokenAuthnMethodClientSecretBasic,
+		enums.TokenAuthnMethodClientSecretJwt, enums.TokenAuthnMethodPrivateKeyJwt,
+		enums.TokenAuthnMethodPca, enums.TokenAuthnMethodPkcs7, enums.TokenAuthnMethodPlugin,
+	} {
+		t.Run(string(method), func(t *testing.T) {
+			cfg := humanBaseConfig(t)
+			cfg.AuthnConfiguration.AuthnMethod = method
+			cfg.AuthnConfiguration.ClientSecretEnvVarName = "TEST_SECRET"
+			assertCode(t, NewConfigValidator().Validate(cfg), constants.UnsupportedAuthenticationMethod)
+		})
+	}
 }
 
 // "none" 仍被拒绝：HUMAN 不需要它（留空即可），CLIENT 不允许无客户端认证。
@@ -167,4 +178,63 @@ func TestValidate_StaleValueBehavior(t *testing.T) {
 		cfg.StaleValueBehavior = "FAST_FAIL"
 		assertCode(t, NewConfigValidator().Validate(cfg), constants.InvalidStaleValueBehavior)
 	})
+}
+
+func TestHumanFileClientIDDefaultsOnlyWhenOmitted(t *testing.T) {
+	for _, entry := range []struct{ key, value string }{
+		{"humanAuthenticateClientId", `""`},
+		{"humanAuthenticateClientId", `null`},
+		{"humanAuthenticateClientId", `" "`},
+		{"humanAuthenticateClientId", "omitted"},
+		{"humanAuthenticateClientId", `"custom-personnel"`},
+		{"HumanAuthenticateClientId", `""`},
+		{"HumanAuthenticateClientId", `null`},
+		{"HumanAuthenticateClientId", `"custom-personnel"`},
+	} {
+		t.Run(entry.key+"/"+entry.value, func(t *testing.T) {
+			text := strings.Replace(scenario13HumanConfigJSON, `"identityType": "HUMAN"`, `"identityType": "HUMAN", "authnMethod": "OIDC", "clientDeployEnvironment": "COMPUTER", "applicationFederatedCredentialName": "fixture"`, 1)
+			if entry.value == "omitted" {
+				text = strings.Replace(text, `,`+"\n"+`        "humanAuthenticateClientId": "iap_developer"`, "", 1)
+			} else {
+				text = strings.Replace(text, `"humanAuthenticateClientId": "iap_developer"`, `"`+entry.key+`": `+entry.value, 1)
+			}
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := NewConfigReader().LoadFromFile(path)
+			var decoded IDaaSClientConfig
+			decodeErr := json.Unmarshal([]byte(text), &decoded)
+			wantID := "custom-personnel"
+			if entry.value == "omitted" {
+				wantID = constants.DefaultHumanAuthenticateClientId
+			} else if entry.value != `"custom-personnel"` {
+				assertCode(t, err, humanClientIDEmpty)
+				assertCode(t, decodeErr, humanClientIDEmpty)
+				return
+			}
+			if err != nil || decodeErr != nil {
+				t.Fatalf("file load: %v, direct decode: %v", err, decodeErr)
+			}
+			for _, candidate := range []*IDaaSClientConfig{cfg, &decoded} {
+				if err := NewConfigValidator().Validate(candidate); err != nil {
+					t.Fatal(err)
+				}
+				if got := candidate.AuthnConfiguration.HumanAuthenticateClientId; got != wantID {
+					t.Errorf("humanAuthenticateClientId = %q, want %q", got, wantID)
+				}
+			}
+		})
+	}
+}
+
+func TestHumanConfigRejectsTlsDowngrade(t *testing.T) {
+	for _, allowHTTP := range []bool{false, true} {
+		cfg := humanBaseConfig(t)
+		cfg.AllowInsecureEndpoint = allowHTTP
+		cfg.HttpConfiguration = &HttpConfiguration{UnsafeIgnoreSSLCert: !allowHTTP}
+		if err := NewConfigValidator().Validate(cfg); !sdkerrors.HasCode(err, "HumanTlsVerificationRequired") {
+			t.Fatalf("expected a HUMAN TLS configuration error, got %v", err)
+		}
+	}
 }

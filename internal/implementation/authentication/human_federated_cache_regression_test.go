@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloud-idaas/idaas-go-core-sdk/credential"
 	"github.com/cloud-idaas/idaas-go-core-sdk/domain"
 	"github.com/cloud-idaas/idaas-go-core-sdk/oauth2"
 )
@@ -55,7 +56,7 @@ func getConcurrently(t *testing.T, p *HumanFederatedOidcTokenProvider, n int, wa
 // TestHumanProvider_ValidTokenNoIdPCalls 回归：token 有效期内重复获取凭证不得访问 IdP。
 // 修复前第二次起每次调用都用 refresh token 请求 IdP。
 func TestHumanProvider_ValidTokenNoIdPCalls(t *testing.T) {
-	cachePath := filepath.Join(t.TempDir(), "human-cache.json")
+	cachePath := filepath.Join(privateHumanTestDir(t), "human-cache.json")
 
 	p, calls := countingHumanProvider(t, cachePath, func(int64) *domain.HttpResponse {
 		return &domain.HttpResponse{StatusCode: 200, Body: makeBoundaryTokenJSON("test-unexpected", "rt", 3600)}
@@ -78,10 +79,35 @@ func TestHumanProvider_ValidTokenNoIdPCalls(t *testing.T) {
 	}
 }
 
+func TestHumanProvider_RecoversFromInvalidCachedToken(t *testing.T) {
+	cachePath := filepath.Join(privateHumanTestDir(t), "human-cache.json")
+	p, calls := countingHumanProvider(t, cachePath, func(n int64) *domain.HttpResponse {
+		if n == 1 {
+			return &domain.HttpResponse{StatusCode: 200, Body: makeBoundaryDeviceCodeJSON("synthetic-device", 60, 1)}
+		}
+		return &domain.HttpResponse{StatusCode: 200, Body: makeBoundaryTokenJSON("synthetic-new-access", "synthetic-new-refresh", 3600)}
+	})
+	t.Cleanup(func() { _ = p.Close() })
+	p.WithUserCodeHandler(func(string, string) {})
+	p.writeToLocalCache(context.Background(), &credential.IDaaSTokenResponse{
+		AccessToken: "synthetic-cached-access", RefreshToken: "synthetic-cached-refresh",
+		TokenType: "invalid", ExpiresIn: 3600, ReceivedAt: time.Now(),
+	})
+	for i := 0; i < 2; i++ {
+		token, err := p.GetOidcToken()
+		if err != nil || token != "synthetic-new-access" {
+			t.Fatalf("call %d did not use the recovered session: %v", i, err)
+		}
+	}
+	if n := atomic.LoadInt64(calls); n != 2 {
+		t.Errorf("expected one device authorization and its token request, got %d requests", n)
+	}
+}
+
 // TestHumanProvider_ConcurrentFirstCallsSingleDeviceFlow 回归：并发首次调用只跑一次 device flow，
 // 之后 token 有效期内不再访问 IdP。
 func TestHumanProvider_ConcurrentFirstCallsSingleDeviceFlow(t *testing.T) {
-	cachePath := filepath.Join(t.TempDir(), "human-cache.json")
+	cachePath := filepath.Join(privateHumanTestDir(t), "human-cache.json")
 	var deviceCodeCalls int64
 	p, calls := countingHumanProvider(t, cachePath, func(n int64) *domain.HttpResponse {
 		if n == 1 {
@@ -90,6 +116,7 @@ func TestHumanProvider_ConcurrentFirstCallsSingleDeviceFlow(t *testing.T) {
 		}
 		return &domain.HttpResponse{StatusCode: 200, Body: makeBoundaryTokenJSON("test-device-at", "test-device-rt", 3600)}
 	})
+	p.WithUserCodeHandler(func(string, string) {})
 
 	getConcurrently(t, p, 20, "test-device-at")
 	afterFirst := atomic.LoadInt64(calls)

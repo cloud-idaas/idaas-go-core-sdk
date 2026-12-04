@@ -2,22 +2,23 @@ package config
 
 import (
 	"context"
+	"strings"
 
+	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
 	"github.com/cloud-idaas/idaas-go-core-sdk/logger"
 	"github.com/cloud-idaas/idaas-go-core-sdk/util"
 )
 
 // NormalizeEndpoints 就地归一化配置中的全部 endpoint。
 //
-// 与 factory.normalizeEndpoints 行为一致:对裸 hostname 自动补 https://,
-// 对 http:// 在非逃生舱模式下提升为 https://。调用方在 Validate 前调用本方法,
-// 可避免裸 hostname 因缺 scheme 被 validator 拒绝(factory.Initialize 内部会
-// 自动调用,但直接使用 config 包的调用方需要显式调用)。
+// 裸 hostname 补全为 https://。HUMAN 保留显式 http:// 供 Validate 拒绝。
+// CLIENT 在未允许明文端点时将 http:// 提升为 https://。
 //
 // samples/refresh-token 等直接使用 config 包的调用方:
 // LoadWithPriority 不做端点归一化,Validate 会拒绝裸 hostname。
 func (c *IDaaSClientConfig) NormalizeEndpoints() {
-	allowInsecure := c.AllowInsecureEndpoint
+	preserveHTTP := c.AllowInsecureEndpoint || (c.AuthnConfiguration != nil &&
+		strings.EqualFold(strings.TrimSpace(string(c.AuthnConfiguration.IdentityType)), string(enums.AuthenticationIdentityHuman)))
 
 	fields := []struct {
 		name string
@@ -31,7 +32,7 @@ func (c *IDaaSClientConfig) NormalizeEndpoints() {
 	}
 	for _, f := range fields {
 		original := *f.ptr
-		normalized := util.NormalizeEndpointWithSecurity(original, allowInsecure)
+		normalized := util.NormalizeEndpointWithSecurity(original, preserveHTTP)
 		if normalized == original {
 			continue
 		}

@@ -267,12 +267,17 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_VULN_SOURCE }}
+          cache-dependency-path: |
+            go.sum
+            samples/go.sum
+            examples/human-federation/go.sum
       - name: install govulncheck
         run: go install golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}
       - name: scan SDK and sample source
         run: |
           govulncheck ./...
           (cd samples && govulncheck ./...)
+          (cd examples/human-federation && govulncheck ./...)
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_STABLE }}
@@ -324,7 +329,9 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_STABLE }}
-          cache-dependency-path: samples/go.sum
+          cache-dependency-path: |
+            samples/go.sum
+            examples/human-federation/go.sum
       - name: test sample build script
         run: bash scripts/test-build-samples.sh
       - name: build
@@ -334,10 +341,15 @@ jobs:
       - name: vet
         working-directory: samples
         run: go vet ./...
+      - name: Build and vet the human federation example
+        working-directory: examples/human-federation
+        run: |
+          go build -mod=readonly ./...
+          go vet -mod=readonly ./...
 
-  # Compile the live integration suite with cloud requests disabled.
+  # Run local protocol coverage with live cloud requests disabled.
   integration:
-    name: integration (skip on missing creds)
+    name: integration (local protocol)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -351,5 +363,5 @@ jobs:
       - name: integration tests
         env:
           IDAAS_IT: "off"
-        # Compile the integration suite without making cloud requests.
+          IDAAS_IT_LOCAL_PROTOCOL: "on"
         run: go test -tags=integration -race ./...

@@ -105,7 +105,7 @@ func TestBoundary_AwsEc2Provider_GetAttestedDocument_TransportError(t *testing.T
 // HTTP client and a temp cache path, suitable for boundary tests.
 func newBoundaryHumanProvider(t *testing.T, mock *mockAuthHttpClient) *HumanFederatedOidcTokenProvider {
 	t.Helper()
-	tmpDir := t.TempDir()
+	tmpDir := privateHumanTestDir(t)
 	cachePath := filepath.Join(tmpDir, "human-cache.json")
 	return &HumanFederatedOidcTokenProvider{
 		clientId:                    "test-client-id",
@@ -113,6 +113,7 @@ func newBoundaryHumanProvider(t *testing.T, mock *mockAuthHttpClient) *HumanFede
 		tokenEndpoint:               "https://token.example.com",
 		deviceAuthorizationEndpoint: "https://device.example.com",
 		localHumanCachePath:         cachePath,
+		userCodeHandler:             func(string, string) {},
 		httpClient:                  mock,
 		oauth2Util:                  oauth2.NewOAuth2TokenUtil(mock),
 	}
@@ -133,6 +134,7 @@ func makeBoundaryTokenJSON(tokVal, rtVal string, expiresIn int64) []byte {
 func makeBoundaryDeviceCodeJSON(deviceCode string, expiresIn, interval int64) []byte {
 	var resp domain.DeviceCodeResponse
 	resp.DeviceCode = deviceCode
+	resp.UserCode = "TEST"
 	resp.VerificationURI = "https://verify.example.com"
 	resp.ExpiresIn = expiresIn
 	resp.Interval = interval
@@ -149,7 +151,7 @@ func writeBoundaryCacheFile(t *testing.T, p *HumanFederatedOidcTokenProvider, to
 	token.ExpiresIn = expiresIn
 	token.RefreshToken = rtVal
 	token.ReceivedAt = receivedAt
-	p.writeToLocalCache(&token)
+	p.writeToLocalCache(context.Background(), &token)
 	if _, err := os.Stat(p.localHumanCachePath); err != nil {
 		t.Fatalf("failed to write cache file: %v", err)
 	}
@@ -205,7 +207,7 @@ func TestBoundary_HumanProvider_DefaultCachePath_InstanceId(t *testing.T) {
 	t.Setenv("HOME", "/tmp/fake-home")
 	t.Setenv("CLOUD_IDAAS_HUMAN_CREDENTIAL_CACHE_PATH", "")
 
-	// instanceId provided → file name is {instanceId}_{clientId}.json
+	// The previous file path is retained for migration of a securely bound session.
 	p := NewHumanFederatedOidcTokenProvider(
 		"inst-99",
 		"client-123",
@@ -216,8 +218,8 @@ func TestBoundary_HumanProvider_DefaultCachePath_InstanceId(t *testing.T) {
 		nil,
 	)
 	expected := filepath.FromSlash("/tmp/fake-home/.cloud_idaas/human-cache/inst-99_client-123.json")
-	if p.localHumanCachePath != expected {
-		t.Errorf("instanceId-scoped path: got %q, want %q", p.localHumanCachePath, expected)
+	if p.legacyHumanCachePath != expected || p.localHumanCachePath == expected {
+		t.Errorf("new path %q did not preserve legacy lookup at %q", p.localHumanCachePath, expected)
 	}
 
 	// empty instanceId → backward-compatible {clientId}.json
@@ -231,8 +233,8 @@ func TestBoundary_HumanProvider_DefaultCachePath_InstanceId(t *testing.T) {
 		nil,
 	)
 	expected2 := filepath.FromSlash("/tmp/fake-home/.cloud_idaas/human-cache/client-123.json")
-	if p2.localHumanCachePath != expected2 {
-		t.Errorf("legacy path: got %q, want %q", p2.localHumanCachePath, expected2)
+	if p2.legacyHumanCachePath != expected2 || p2.localHumanCachePath == p.localHumanCachePath {
+		t.Errorf("empty instance cache path was not isolated: %q", p2.localHumanCachePath)
 	}
 }
 
@@ -281,7 +283,7 @@ func TestBoundary_HumanProvider_DefaultCachePath_NoTraversal(t *testing.T) {
 
 // b. tryReuseLocalCache with valid cache (far-future expiry)
 func TestBoundary_TryReuseLocalCache_ValidCache(t *testing.T) {
-	tmpDir := t.TempDir()
+	tmpDir := privateHumanTestDir(t)
 	cachePath := filepath.Join(tmpDir, "cache.json")
 
 	p := &HumanFederatedOidcTokenProvider{
@@ -315,7 +317,7 @@ func TestBoundary_TryReuseLocalCache_NoCacheFile(t *testing.T) {
 
 // d. tryReuseLocalCache with invalid JSON
 func TestBoundary_TryReuseLocalCache_InvalidJSON(t *testing.T) {
-	tmpDir := t.TempDir()
+	tmpDir := privateHumanTestDir(t)
 	cachePath := filepath.Join(tmpDir, "cache.json")
 	if err := os.WriteFile(cachePath, []byte("{invalid json}"), 0o600); err != nil {
 		t.Fatalf("failed to write cache file: %v", err)
@@ -333,7 +335,7 @@ func TestBoundary_TryReuseLocalCache_InvalidJSON(t *testing.T) {
 
 // e. tryReuseLocalCache with expiring token + refresh via mock HTTP
 func TestBoundary_TryReuseLocalCache_ExpiringTokenWithRefresh(t *testing.T) {
-	tmpDir := t.TempDir()
+	tmpDir := privateHumanTestDir(t)
 	cachePath := filepath.Join(tmpDir, "cache.json")
 
 	// ExpiresIn=100, ReceivedAt = now - 90s → token expires in ~10s
@@ -373,7 +375,7 @@ func TestBoundary_TryReuseLocalCache_ExpiringTokenWithRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to read cache file after refresh: %v", err)
 	}
-	var stored humanCredentialCache
+	var stored humanSessionCache
 	if err := json.Unmarshal(cacheData, &stored); err != nil {
 		t.Fatalf("failed to unmarshal cache: %v", err)
 	}
@@ -387,7 +389,7 @@ func TestBoundary_TryReuseLocalCache_ExpiringTokenWithRefresh(t *testing.T) {
 // The returned token should preserve the old refresh_token so subsequent refreshes don't
 // fall back to device flow.
 func TestBoundary_TryReuseLocalCache_RefreshTokenPreserved(t *testing.T) {
-	tmpDir := t.TempDir()
+	tmpDir := privateHumanTestDir(t)
 	cachePath := filepath.Join(tmpDir, "cache.json")
 
 	// ExpiresIn=100, ReceivedAt = now - 90s → token expires in ~10s → WillSoonExpire = true
@@ -429,7 +431,7 @@ func TestBoundary_TryReuseLocalCache_RefreshTokenPreserved(t *testing.T) {
 
 // h. cache-reuse invalid_grant → returns (nil, nil) → caller falls back to device flow.
 func TestBoundary_TryReuseLocalCache_InvalidGrantReturnsNilNoErr(t *testing.T) {
-	tmpDir := t.TempDir()
+	tmpDir := privateHumanTestDir(t)
 	cachePath := filepath.Join(tmpDir, "cache.json")
 
 	mock := &mockAuthHttpClient{
@@ -461,7 +463,7 @@ func TestBoundary_TryReuseLocalCache_InvalidGrantReturnsNilNoErr(t *testing.T) {
 
 // i. cache-reuse transient error → returns (nil, err) → caller propagates, no device flow.
 func TestBoundary_TryReuseLocalCache_TransientErrPropagates(t *testing.T) {
-	tmpDir := t.TempDir()
+	tmpDir := privateHumanTestDir(t)
 	cachePath := filepath.Join(tmpDir, "cache.json")
 
 	mock := &mockAuthHttpClient{
@@ -507,14 +509,7 @@ func TestBoundary_GetTokenWithDeviceAuthorization_SuccessFirstPoll(t *testing.T)
 		},
 	}
 
-	p := &HumanFederatedOidcTokenProvider{
-		clientId:                    "test-client",
-		tokenEndpoint:               "https://token.example.com",
-		deviceAuthorizationEndpoint: "https://device.example.com",
-		httpClient:                  mock,
-		oauth2Util:                  oauth2.NewOAuth2TokenUtil(mock),
-	}
-
+	p := newBoundaryHumanProvider(t, mock)
 	token, err := p.getTokenWithDeviceAuthorization(context.Background())
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -552,14 +547,7 @@ func TestBoundary_GetTokenWithDeviceAuthorization_PendingThenSuccess(t *testing.
 		},
 	}
 
-	p := &HumanFederatedOidcTokenProvider{
-		clientId:                    "test-client",
-		tokenEndpoint:               "https://token.example.com",
-		deviceAuthorizationEndpoint: "https://device.example.com",
-		httpClient:                  mock,
-		oauth2Util:                  oauth2.NewOAuth2TokenUtil(mock),
-	}
-
+	p := newBoundaryHumanProvider(t, mock)
 	token, err := p.getTokenWithDeviceAuthorization(context.Background())
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -585,14 +573,14 @@ func TestBoundary_WriteToLocalCache(t *testing.T) {
 	token.RefreshToken = "test-write-rt"
 	token.ReceivedAt = time.Now()
 
-	p.writeToLocalCache(&token)
+	p.writeToLocalCache(context.Background(), &token)
 
 	data, err := os.ReadFile(cachePath)
 	if err != nil {
 		t.Fatalf("expected cache file to be written: %v", err)
 	}
 
-	var stored humanCredentialCache
+	var stored humanSessionCache
 	if err := json.Unmarshal(data, &stored); err != nil {
 		t.Fatalf("failed to unmarshal written cache: %v", err)
 	}
@@ -870,7 +858,7 @@ func TestBoundary_HumanProvider_FullFlow_MaliciousInstanceId(t *testing.T) {
 		enums.StaleValueBehaviorRefresh,
 		"",
 		mock,
-	)
+	).WithUserCodeHandler(func(string, string) {})
 
 	cred, err := p.GetCredentialWithContext(context.Background())
 	if err != nil {

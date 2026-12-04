@@ -87,7 +87,8 @@ func TestHumanRefreshLogsOmitCredentialsAndPreserveRouting(t *testing.T) {
 			p := &HumanFederatedOidcTokenProvider{
 				instanceId: "instance", clientId: "human-client", scope: "app|read",
 				tokenEndpoint: "https://token.example.test", deviceAuthorizationEndpoint: "https://device.example.test",
-				localHumanCachePath: filepath.Join(t.TempDir(), "human.json"),
+				localHumanCachePath: filepath.Join(privateHumanTestDir(t), "human.json"),
+				userCodeHandler:     func(string, string) {},
 				httpClient:          client, oauth2Util: oauth2.NewOAuth2TokenUtil(client),
 			}
 			past := time.Now().Add(-time.Hour)
@@ -97,7 +98,7 @@ func TestHumanRefreshLogsOmitCredentialsAndPreserveRouting(t *testing.T) {
 				ExpiresIn: 60, ExpiresAt: &expired, ReceivedAt: past,
 			}
 			if tc.disk {
-				p.writeToLocalCache(seed)
+				p.writeToLocalCache(context.Background(), seed)
 				if _, err := os.Stat(p.localHumanCachePath); err != nil {
 					t.Fatal("synthetic cache was not written")
 				}

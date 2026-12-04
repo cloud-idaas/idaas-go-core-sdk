@@ -25,8 +25,9 @@ Report IDaaS service or other Alibaba Cloud product vulnerabilities through the
 
 - Keep HTTPS and certificate verification enabled in production.
 - The default HTTP client rejects cross-origin redirects and URL userinfo; at most four same-origin redirects are followed.
-- Device-flow structured logs omit verification URIs and user codes. The default CLI callback displays
-  them on stdout; server integrations must supply their own callback. The SDK does not open a browser automatically.
+- Device-flow structured logs omit verification URIs and user codes. The default prompt displays them on
+  interactive stdout. With redirected stdout, configure a user-code handler before initialization to support
+  device authorization. The user opens the verification page in a browser.
 - HUMAN cache files use private directories. Protect credential files and avoid shared cache paths.
 - `OpenBrowser` accepts only HTTP and HTTPS URLs.
 - Raw error diagnostics, unwrapped causes, token getters and JSON serialization may expose credentials.

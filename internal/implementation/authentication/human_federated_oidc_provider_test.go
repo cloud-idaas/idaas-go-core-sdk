@@ -39,23 +39,12 @@ func TestResolveDeviceCodeDeadline_FutureExpiresAtCappedToMax(t *testing.T) {
 	}
 }
 
-// TestResolveDeviceCodeDeadline_PastExpiresAtFallsBackToExpiresIn 验证修复点：当服务端返回
-// 过去的 expires_at（时钟漂移 / 异常）时，必须忽略它并回退到 expires_in，否则会一次轮询都
-// 不进入就立即超时。: expires_in 同样受 180s 上限约束。
-func TestResolveDeviceCodeDeadline_PastExpiresAtFallsBackToExpiresIn(t *testing.T) {
-	pastExpiresAt := time.Now().Add(-1 * time.Hour).Unix()
-	// 取上限内的 expires_in，验证回退值原样采用。
-	expiresIn := int64(120)
-
-	before := time.Now()
-	deadline := resolveDeviceCodeDeadline(pastExpiresAt, expiresIn)
-
-	expectedMin := before.Add(time.Duration(expiresIn) * time.Second)
-	if deadline.Before(expectedMin.Add(-allowedDelta)) || deadline.After(expectedMin.Add(allowedDelta)) {
-		t.Errorf("expected deadline ~%v (now + expires_in), got %v", expectedMin, deadline)
-	}
-	if !deadline.After(time.Now()) {
-		t.Errorf("deadline must be in the future so polling can run, got %v", deadline)
+// Expired device codes must not gain a fresh relative lifetime.
+func TestResolveDeviceCodeDeadline_PastExpiresAtIsAuthoritative(t *testing.T) {
+	past := time.Now().Add(-time.Hour).Unix()
+	deadline := resolveDeviceCodeDeadline(past, 120)
+	if deadline.Unix() != past {
+		t.Fatal("expired absolute deadline was extended")
 	}
 }
 
@@ -78,17 +67,11 @@ func TestResolveDeviceCodeDeadline_OverflowExpiresInCapped(t *testing.T) {
 	}
 }
 
-// TestResolveDeviceCodeDeadline_PastExpiresAtNoExpiresInFallsBackToMax 验证：过去的 expires_at
-// 且没有 expires_in 时，回退到默认等待上限 MaxWaitIntervalSeconds。
-func TestResolveDeviceCodeDeadline_PastExpiresAtNoExpiresInFallsBackToMax(t *testing.T) {
-	pastExpiresAt := time.Now().Add(-1 * time.Hour).Unix()
-
-	before := time.Now()
-	deadline := resolveDeviceCodeDeadline(pastExpiresAt, 0)
-
-	expectedMin := before.Add(MaxWaitIntervalSeconds * time.Second)
-	if deadline.Before(expectedMin.Add(-allowedDelta)) || deadline.After(expectedMin.Add(allowedDelta)) {
-		t.Errorf("expected deadline ~%v (now + max), got %v", expectedMin, deadline)
+// Missing relative expiry cannot override an explicitly expired device code.
+func TestResolveDeviceCodeDeadline_PastExpiresAtWithoutRelativeExpiry(t *testing.T) {
+	past := time.Now().Add(-time.Hour).Unix()
+	if deadline := resolveDeviceCodeDeadline(past, 0); deadline.Unix() != past {
+		t.Fatal("expired device code was reused")
 	}
 }
 

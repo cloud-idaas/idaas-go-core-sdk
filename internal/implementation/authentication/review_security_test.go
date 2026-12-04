@@ -8,7 +8,6 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
 	"github.com/cloud-idaas/idaas-go-core-sdk/domain"
 	sdkerrors "github.com/cloud-idaas/idaas-go-core-sdk/errors"
-	"github.com/cloud-idaas/idaas-go-core-sdk/oauth2"
 )
 
 func TestReviewDeviceAuthorizationPendingCompatibility(t *testing.T) {
@@ -18,8 +17,8 @@ func TestReviewDeviceAuthorizationPendingCompatibility(t *testing.T) {
 		status          int
 		custom, success bool
 	}{
-		{"non-standard-pending", "authorization pending " + secret, 400, false, true},
-		{"custom-pending", "authorization pending", 400, true, true},
+		{"non-standard-pending", "authorization pending " + secret, 400, false, false},
+		{"custom-pending", "authorization pending", 400, true, false},
 		{"non-pending", secret, 400, false, false},
 		{"server-failure", "authorization pending " + secret, 500, false, false},
 	} {
@@ -38,7 +37,7 @@ func TestReviewDeviceAuthorizationPendingCompatibility(t *testing.T) {
 				}
 				return &domain.HttpResponse{StatusCode: 200, Body: makeBoundaryTokenJSON("synthetic-token", "synthetic-refresh", 3600)}, nil
 			}}
-			p := &HumanFederatedOidcTokenProvider{clientId: "synthetic-client", tokenEndpoint: "https://token.example.com", deviceAuthorizationEndpoint: "https://device.example.com", httpClient: mock, oauth2Util: oauth2.NewOAuth2TokenUtil(mock)}
+			p := newBoundaryHumanProvider(t, mock)
 			token, err := p.getTokenWithDeviceAuthorization(context.Background())
 			if tc.success {
 				if err != nil || token == nil || polls != 2 {

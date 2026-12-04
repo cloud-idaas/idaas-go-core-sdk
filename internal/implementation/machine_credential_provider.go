@@ -2,6 +2,8 @@ package implementation
 
 import (
 	"context"
+	stderrors "errors"
+	"net/http"
 	"time"
 
 	"github.com/cloud-idaas/idaas-go-core-sdk/cache"
@@ -10,8 +12,9 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/credential"
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
 	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
-	"github.com/cloud-idaas/idaas-go-core-sdk/http"
+	sdkhttp "github.com/cloud-idaas/idaas-go-core-sdk/http"
 	"github.com/cloud-idaas/idaas-go-core-sdk/internal/implementation/authentication"
+	"github.com/cloud-idaas/idaas-go-core-sdk/internal/tokenrefresh"
 	"github.com/cloud-idaas/idaas-go-core-sdk/oauth2"
 	"github.com/cloud-idaas/idaas-go-core-sdk/plugin"
 	"github.com/cloud-idaas/idaas-go-core-sdk/provider"
@@ -23,7 +26,7 @@ import (
 type IDaaSMachineCredentialProvider struct {
 	*AbstractRefreshedCredentialProvider
 	config     *config.IDaaSClientConfig
-	httpClient http.HttpClient
+	httpClient sdkhttp.HttpClient
 	// scope 构造时绑定、之后不变，所有 grant 都发送它。
 	// 不读 config.Scope：factory 按 scope 为每个 scope 各建一个 provider，共享同一份 config。
 	scope         string
@@ -37,7 +40,7 @@ type IDaaSMachineCredentialProvider struct {
 func NewIDaaSMachineCredentialProvider(
 	cfg *config.IDaaSClientConfig,
 	staleBehavior enums.StaleValueBehavior,
-	httpClient http.HttpClient,
+	httpClient sdkhttp.HttpClient,
 ) *IDaaSMachineCredentialProvider {
 	return NewIDaaSMachineCredentialProviderForScope(cfg, cfg.Scope, staleBehavior, httpClient)
 }
@@ -48,7 +51,7 @@ func NewIDaaSMachineCredentialProviderForScope(
 	cfg *config.IDaaSClientConfig,
 	scope string,
 	staleBehavior enums.StaleValueBehavior,
-	httpClient http.HttpClient,
+	httpClient sdkhttp.HttpClient,
 ) *IDaaSMachineCredentialProvider {
 	mcp := &IDaaSMachineCredentialProvider{
 		config:     cfg,
@@ -95,6 +98,31 @@ func NewIDaaSMachineCredentialProviderForScope(
 	mcp.supplier.WithTokenPolicy(mode).WithAsyncRefreshTimeout(CredentialTimeout(cfg, false, 0))
 
 	return mcp
+}
+
+func isFederationRejection(err error) bool {
+	var serverErr *errors.ServerError
+	if stderrors.As(err, &serverErr) {
+		return false
+	}
+	var oauthErr *errors.OAuth2Error
+	if !stderrors.As(err, &oauthErr) || oauthErr == nil {
+		var httpErr *errors.HttpError
+		return stderrors.As(err, &httpErr) && httpErr != nil &&
+			(httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden)
+	}
+	switch oauthErr.HTTPStatus {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return true
+	case http.StatusBadRequest:
+		switch oauthErr.OAuthCode {
+		case "access_denied", "unauthorized_client", "invalid_client", "invalid_grant", "invalid_scope",
+			"invalid_client_assertion", "invalid_client_assertion_type", "invalid_application_federated_credential_name",
+			"invalid_token", "insufficient_scope", "operation_denied_by_license":
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeCredential(value credential.IDaaSCredential, startedAt time.Time) (*credential.IDaaSTokenResponse, error) {
@@ -277,6 +305,9 @@ func (p *IDaaSMachineCredentialProvider) getOidcCredentialForDeployEnv(ctx conte
 		p.scope,
 	)
 	if err != nil {
+		if p.config.AuthnConfiguration.IdentityType == enums.AuthenticationIdentityHuman && isFederationRejection(err) {
+			return nil, tokenrefresh.Rejection{Cause: err}
+		}
 		return nil, err
 	}
 	return tokenResp, nil

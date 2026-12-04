@@ -16,10 +16,16 @@ In the reviewed public checkout, replace both placeholders:
 ```sh
 version='<release-version>'
 revision='<reviewed-public-commit-sha>'
-git fetch origin main --tags
-git merge-base --is-ancestor "$revision" origin/main
-git tag -a "$version" "$revision" -m "$version"
-git -c push.followTags=false push https://github.com/cloud-idaas/idaas-go-core-sdk.git "refs/tags/$version:refs/tags/$version"
+(
+  set -e
+  git fetch origin main --tags
+  if ! git merge-base --is-ancestor "$revision" origin/main; then
+    printf '%s\n' 'The release revision must belong to public main.' >&2
+    exit 1
+  fi
+  git tag -a "$version" "$revision" -m "$version"
+  git -c push.followTags=false push https://github.com/cloud-idaas/idaas-go-core-sdk.git "refs/tags/$version:refs/tags/$version"
+)
 ```
 
 Do not replace existing tags. The [release workflow](.github/workflows/release.yml)
@@ -31,8 +37,9 @@ Confirm all jobs, prerelease status and attachments; a tag alone is not release 
 Use a fresh consumer/cache with no workspace or local replacement:
 
 ```sh
-consumer_dir=$(mktemp -d)
 (
+  set -e
+  consumer_dir=$(mktemp -d)
   cd "$consumer_dir"
   export GOWORK=off GOMODCACHE="$consumer_dir/modcache"
   export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org

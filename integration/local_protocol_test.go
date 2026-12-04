@@ -135,7 +135,11 @@ func TestLocalProtocolHumanRefreshAndFallback(t *testing.T) {
 				localProtocolJSON(w, 200, map[string]interface{}{"access_token": token, "refresh_token": refreshSecret, "expires_in": ttl, "token_type": "Bearer", "scope": "openid offline_access"})
 			}))
 			t.Cleanup(server.Close)
-			cacheFile := filepath.Join(t.TempDir(), "human.json")
+			cacheDir := filepath.Join(t.TempDir(), "private")
+			if err := os.Mkdir(cacheDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			cacheFile := filepath.Join(cacheDir, "human.json")
 			p := localHumanProvider(t, server, cacheFile, context.Background(), func(uri, code string) {
 				if !strings.Contains(uri, shortCode) || code != shortCode {
 					t.Error("user-code handler did not receive the complete verification URI")

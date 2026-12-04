@@ -8,6 +8,7 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
 	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
+	"github.com/cloud-idaas/idaas-go-core-sdk/internal/tokenrefresh"
 	"github.com/cloud-idaas/idaas-go-core-sdk/logger"
 )
 
@@ -34,6 +35,7 @@ type CachedResultSupplier[T any] struct {
 	lastRefreshFailure  time.Time        // 最近一次刷新失败的时刻；成功后清零
 	consecutiveFailures int              // 连续刷新失败次数；用于降级事件判定，成功后清零
 	degraded            bool             // Token 缓存已实际回退到仍有效的凭据
+	rejectedRefresh     error            // An authoritative denial invalidated the cached token.
 	prefetchStrategy    PrefetchStrategy // 可选预取策略 (接通 cache/strategy)
 	scope               string           // 绑定的 scope，在 RefreshEvent 中携带
 }
@@ -414,6 +416,11 @@ func (s *CachedResultSupplier[T]) doRefresh(ctx context.Context) (*RefreshResult
 		s.mu.Unlock()
 		return s.waitInflight(ctx, call)
 	}
+	if s.rejectedRefresh != nil && s.nowLocked().Sub(s.lastRefreshFailure) < s.staleRetryBackoff {
+		err := s.rejectedRefresh
+		s.mu.Unlock()
+		return nil, err
+	}
 
 	// A caller may have observed the old cache just before another worker
 	// committed. Recheck under the same lock that owns the singleflight slot.
@@ -545,7 +552,7 @@ func (s *CachedResultSupplier[T]) runRefreshAndCommit(
 	s.mu.RLock()
 	tokenPolicy := s.tokenPolicy
 	s.mu.RUnlock()
-	if tokenPolicy && refreshCtx.Err() != nil {
+	if _, rejected := err.(tokenrefresh.Rejection); tokenPolicy && refreshCtx.Err() != nil && !rejected {
 		result, err = nil, refreshCtx.Err()
 	}
 	s.commitRefresh(result, err, myGeneration, call)
@@ -658,7 +665,7 @@ func (s *CachedResultSupplier[T]) triggerAsyncRefresh() {
 // logger.WithoutCancel(baseCtx)——refresh ctx 取消后日志仍须落盘。
 func (s *CachedResultSupplier[T]) doAsyncRefresh() {
 	s.mu.Lock()
-	if s.ongoingRefresh != nil {
+	if s.ongoingRefresh != nil || s.rejectedRefresh != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -718,6 +725,7 @@ func (s *CachedResultSupplier[T]) commitRefresh(
 		if s.generation == myGeneration {
 			if err == nil && result != nil {
 				s.cachedResult = result
+				s.rejectedRefresh = nil
 				s.lastRefreshFailure = time.Time{}
 				wasDegraded := s.consecutiveFailures > 0
 				if s.tokenPolicy {
@@ -730,6 +738,11 @@ func (s *CachedResultSupplier[T]) commitRefresh(
 				}
 				events = append(events, RefreshEvent{Kind: RefreshEventRefreshed, ExpiresAt: result.ExpiresAt, Scope: evScope})
 			} else {
+				if rejected, ok := err.(tokenrefresh.Rejection); ok {
+					err = rejected.Cause
+					s.cachedResult = nil
+					s.rejectedRefresh = err
+				}
 				s.lastRefreshFailure = s.nowLocked()
 				wasDegraded := s.consecutiveFailures > 0
 				s.consecutiveFailures++
@@ -773,6 +786,7 @@ func (s *CachedResultSupplier[T]) commitRefresh(
 func (s *CachedResultSupplier[T]) Invalidate() {
 	s.mu.Lock()
 	s.cachedResult = nil
+	s.rejectedRefresh = nil
 	s.ongoingRefresh = nil
 	s.generation++
 	s.lastRefreshFailure = time.Time{}
@@ -781,9 +795,9 @@ func (s *CachedResultSupplier[T]) Invalidate() {
 	s.mu.Unlock()
 }
 
-// ErrStaleCredentialReturned 返回已过期凭证时的错误信号。
-//
-// 调用方可选择忽略此错误继续使用旧值，或据此触发降级逻辑。
+// ErrStaleCredentialReturned indicates that the cached value expired.
+// Generic ALLOW and REFRESH policies can return the expired value with this
+// error. Suppliers using WithTokenPolicy return a nil result.
 var ErrStaleCredentialReturned = errors.NewCacheError(
 	constants.CachedResultStale,
 	"cached credential is stale; a refresh was attempted but failed, the old value is returned for fallback",
@@ -856,18 +870,28 @@ func (s *CachedResultSupplier[T]) tokenDelivery(result *RefreshResult[T], err er
 	if s.baseCtx != nil && s.baseCtx.Err() != nil {
 		return nil, s.baseCtx.Err()
 	}
-	if result != nil && !s.nowLocked().Before(result.ExpiresAt) {
-		return nil, ErrStaleCredentialReturned
-	}
 	if err != nil {
 		return nil, err
 	}
 	if result == nil {
 		return nil, ErrNilRefreshResult
 	}
+	if s.rejectedRefresh != nil {
+		return nil, s.rejectedRefresh
+	}
+	if s.cachedResult == nil {
+		return nil, ErrRefreshInvalidated
+	}
+	// Use the currently committed token if a concurrent refresh replaced this snapshot.
+	if result != s.cachedResult {
+		result, fallback = s.cachedResult, false
+	}
+	if !s.nowLocked().Before(result.ExpiresAt) {
+		return nil, ErrStaleCredentialReturned
+	}
 	// A failed prefetch does not itself imply fallback: a subsequent successful
 	// delivery of the old token does. A waiter timeout can precede worker failure.
-	if result == s.cachedResult && !s.degraded && (fallback || s.consecutiveFailures > 0) {
+	if !s.degraded && (fallback || s.consecutiveFailures > 0) {
 		s.degraded = true
 		failures := s.consecutiveFailures
 		if failures == 0 {

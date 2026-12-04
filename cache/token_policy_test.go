@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
+	"github.com/cloud-idaas/idaas-go-core-sdk/internal/tokenrefresh"
 )
 
 type parityClock struct{ nanos int64 }
@@ -168,6 +169,60 @@ func TestTokenPolicyDeliveryRecheck(t *testing.T) {
 	}
 	if r, e := s.tokenDelivery(nil, nil, false); r != nil || e != ErrNilRefreshResult {
 		t.Fatal(r, e)
+	}
+}
+
+func TestTokenPolicyAsyncRejectionInvalidatesSnapshots(t *testing.T) {
+	start := time.Unix(1700000000, 0)
+	clock := &parityClock{}
+	clock.set(start)
+	denial := errors.New("federation refused")
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var calls int32
+	s := NewCachedResultSupplier(func(context.Context) (*RefreshResult[string], error) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			close(entered)
+			<-release
+			return nil, tokenrefresh.Rejection{Cause: denial}
+		}
+		return &RefreshResult[string]{Value: "new", ExpiresAt: start.Add(time.Hour)}, nil
+	}, enums.StaleValueBehaviorAllow).WithClock(clock).WithTokenPolicy(enums.FailureModeLenient)
+	old := &RefreshResult[string]{
+		Value: "old", PrefetchTime: start, StaleTime: start.Add(time.Minute), ExpiresAt: start.Add(2 * time.Minute),
+	}
+	s.cachedResult = old
+	got, err := s.Get()
+	if got != old || err != nil {
+		close(release)
+		t.Fatal("valid value was unavailable while prefetch was pending", err)
+	}
+	<-entered
+	s.mu.RLock()
+	call := s.ongoingRefresh
+	s.mu.RUnlock()
+	close(release)
+	<-call.done
+
+	if got, err := s.Get(); got != nil || err != denial {
+		t.Fatal("backoff did not return the original refusal", err)
+	}
+	if got, err := s.tokenDelivery(old, nil, false); got != nil || err != denial {
+		t.Fatal("an earlier snapshot bypassed the committed refusal", err)
+	}
+	if atomic.LoadInt32(&calls) != 1 {
+		t.Fatal("retried during backoff")
+	}
+	clock.set(start.Add(s.staleRetryBackoff))
+	if got, err := s.Get(); got == nil || got.Value != "new" || err != nil {
+		t.Fatal("did not recover after the backoff", err)
+	}
+	if got, err := s.tokenDelivery(old, nil, false); got == nil || got.Value != "new" || err != nil {
+		t.Fatal("an earlier snapshot bypassed the successful refresh", err)
+	}
+	s.Invalidate()
+	if got, err := s.tokenDelivery(old, nil, false); got != nil || err != ErrRefreshInvalidated {
+		t.Fatal("an earlier snapshot bypassed invalidation", err)
 	}
 }
 func TestTokenRefreshWindowOrdering(t *testing.T) {

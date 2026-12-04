@@ -24,6 +24,7 @@ type providerCreation struct {
 }
 
 // WithOidcTokenProvider selects a source instead of environment/file discovery.
+// In HUMAN OIDC federation it replaces the SDK's device authorization source.
 // Set it before Initialize; calls during or after initialization are ignored.
 // A nil source restores default selection. Reset clears the selection.
 func (f *IDaaSCredentialProviderFactory) WithOidcTokenProvider(p provider.OidcTokenProvider) *IDaaSCredentialProviderFactory {
@@ -75,6 +76,8 @@ func (f *IDaaSCredentialProviderFactory) failInitialization(generation uint64) {
 		return
 	}
 	cancel, client, providers := f.baseCancel, f.httpClient, f.providers
+	humanSource := f.humanSource
+	f.humanSource = nil
 	owned := f.httpClientOverride == nil
 	if cancel != nil {
 		cancel()
@@ -86,6 +89,9 @@ func (f *IDaaSCredentialProviderFactory) failInitialization(generation uint64) {
 	f.baseCtx, f.baseCancel = nil, nil
 	f.providers = make(map[string]provider.IDaaSCredentialProvider)
 	f.mu.Unlock()
+	if humanSource != nil {
+		closeProviderIfCloser(humanSource)
+	}
 	for _, p := range providers {
 		closeProviderIfCloser(p)
 	}

@@ -118,6 +118,18 @@ func NewDefaultHttpClientWithOptions(connectTimeoutMs, readTimeoutMs int, insecu
 	}
 }
 
+// RequireVerifiedTLS rejects a built-in transport configured to skip peer verification.
+func (c *DefaultHttpClient) RequireVerifiedTLS() error {
+	if c == nil || c.client == nil {
+		return errors.NewConfigError("InvalidHttpClient", "HUMAN authentication requires a configured HTTP client", nil)
+	}
+	if transport, ok := c.client.Transport.(*http.Transport); ok && transport.TLSClientConfig != nil &&
+		transport.TLSClientConfig.InsecureSkipVerify {
+		return errors.NewConfigError(constants.HumanTlsVerificationRequired, "HUMAN authentication requires verified HTTPS", nil)
+	}
+	return nil
+}
+
 // WithTracePropagator 注入分布式 trace context 透传器(W3C TraceContext / B3)。
 // 注入后,ExecuteContext 在发起请求前把 ctx 中的 trace 上下文写入请求头(traceparent 等),
 // 使 SDK 向 token endpoint / IMDS / OIDC provider 的出站请求能关联到宿主的分布式 trace,

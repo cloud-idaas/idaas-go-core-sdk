@@ -6,7 +6,8 @@
 | --- | --- |
 | Development, race tests and release artifacts | Go 1.27.4 |
 | SDK compatibility | Go 1.18 |
-| Samples / slog adapter minimum | Go 1.21 |
+| Standard samples / slog adapter minimum | Go 1.21 |
+| Human federation example minimum | Go 1.25 |
 | Lint | Go 1.22.x and golangci-lint v1.62.0 |
 | Source vulnerability analysis | Go 1.26.11 and govulncheck v1.10.0 |
 
@@ -23,6 +24,7 @@ go test -race ./...
 go run ./scripts/sdk-check comments
 bash scripts/test-integration-output.sh
 (cd samples && go build ./...)
+(cd examples/human-federation && go build ./...)
 (cd logger/adapters/slog && go test ./...)
 ```
 
@@ -31,12 +33,13 @@ Real-service tests require separate setup; see [integration tests](integration/R
 
 ## Vulnerability checks
 
-Check both source modules and an artifact built with the release toolchain:
+Scan the SDK and example modules, then scan an artifact built with the release toolchain:
 
 ```sh
 GOTOOLCHAIN=go1.26.11 go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
 GOTOOLCHAIN=go1.26.11 govulncheck ./...
 GOTOOLCHAIN=go1.26.11 govulncheck -C samples ./...
+GOTOOLCHAIN=go1.26.11 govulncheck -C examples/human-federation ./...
 GOTOOLCHAIN=go1.27.4 go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
 mkdir -p build
 GOTOOLCHAIN=go1.27.4 go build -C samples -o ../build/vuln-obtain-token ./obtain-token
