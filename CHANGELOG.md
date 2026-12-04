@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-Target: **v0.1.0-beta.3**. See [configuration and migration](docs/core-parity-migration.md).
+Target: **v0.1.0-beta.4**. See [configuration and migration](docs/core-parity-migration.md).
 
 ### Added
 
