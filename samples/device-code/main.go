@@ -45,7 +45,7 @@ func main() {
 
 	// 1. 加载配置（仅用于提前校验 identityType，避免用户拿 CLIENT 配置跑 device flow 拿到一脸懵的 401）
 	reader := config.NewConfigReader()
-	cfg, err := reader.LoadWithPriority(*configPath)
+	cfg, proxy, err := reader.LoadWithPriorityWithProxy(*configPath)
 	if err != nil {
 		log.Fatalf("Failed to load configuration: %v", err)
 	}
@@ -56,7 +56,7 @@ func main() {
 	}
 
 	// 2. 初始化工厂（包级函数，内部幂等，自带预热）
-	if err = factory.InitWithConfig(cfg); err != nil {
+	if err = factory.InitWithConfigAndProxy(cfg, proxy); err != nil {
 		log.Fatalf("Failed to initialize factory: %v", err)
 	}
 

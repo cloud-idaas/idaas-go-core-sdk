@@ -40,7 +40,7 @@ func main() {
 
 	// 1. 加载完整 SDK 配置；续期直接调用 oauth2，不启动 factory provider。
 	reader := config.NewConfigReader()
-	cfg, err := reader.LoadWithPriority(*configPath)
+	cfg, proxy, err := reader.LoadWithPriorityWithProxy(*configPath)
 	if err != nil {
 		log.Fatalf("Failed to load configuration: %v", err)
 	}
@@ -59,7 +59,12 @@ func main() {
 	}
 
 	// 4. 直接调用 OAuth2TokenUtil 完成 refresh_token 续期
-	tokenUtil := oauth2.NewOAuth2TokenUtil(newHttpClientFromConfig(cfg))
+	client, err := http.NewDefaultHttpClientWithProxy(cfg.HttpConfiguration, proxy)
+	if err != nil {
+		log.Fatalf("Failed to configure HTTP client: %v", err)
+	}
+	defer client.CloseIdleConnections()
+	tokenUtil := oauth2.NewOAuth2TokenUtil(client)
 
 	fmt.Println("Refreshing access token via refresh_token grant...")
 	tokenResp, err := tokenUtil.RefreshToken(
@@ -78,17 +83,6 @@ func main() {
 	if refreshToken := tokenResp.GetRefreshToken(); refreshToken != "" {
 		fmt.Printf("Refresh Token: %s\n", maskToken(refreshToken))
 	}
-}
-
-func newHttpClientFromConfig(cfg *config.IDaaSClientConfig) http.HttpClient {
-	if cfg.HttpConfiguration == nil {
-		return http.NewDefaultHttpClient(0, 0)
-	}
-	return http.NewDefaultHttpClientWithOptions(
-		cfg.HttpConfiguration.ConnectTimeout,
-		cfg.HttpConfiguration.ReadTimeout,
-		cfg.HttpConfiguration.UnsafeIgnoreSSLCert,
-	)
 }
 
 func maskToken(token string) string {

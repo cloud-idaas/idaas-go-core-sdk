@@ -121,7 +121,7 @@ func main() {
 | `deviceAuthorizationEndpoint` | `HUMAN` 必填 |
 | `openApiEndpoint` | 仅调用 EIAM OpenAPI 的插件需要 |
 | `developerApiEndpoint` | 可选，Developer API 端点 |
-| `httpConfiguration` | 可选，`connectTimeout`/`readTimeout` 单位为毫秒，默认 5000/10000，范围 2000–60000；缺省或零值使用默认值 |
+| `httpConfiguration` | 可选，`connectTimeout`/`readTimeout` 单位为毫秒，默认 5000/10000，范围 2000–60000；缺省或零值使用默认值。代理配置见 [HTTPS 代理](#https-代理)。 |
 | `failureMode` | 等待共享刷新失败时，默认 `LENIENT` 可回退仍有效的令牌，`STRICT` 返回失败。两种模式均拒绝过期令牌，并在收到明确的 HUMAN 联邦拒绝时清除相应应用令牌 |
 | `allowInsecureEndpoint` | 默认 `false`。CLIENT 本地测试可开启以使用显式 HTTP 端点。HUMAN 要求为 `false`。 |
 | `httpConfiguration.unsafeIgnoreSslCert` | 默认 `false`。CLIENT 本地测试可开启以跳过证书校验。HUMAN 要求为 `false`。 |
@@ -132,6 +132,54 @@ func main() {
 
 生产环境保持两项不安全选项关闭。裸主机名会补全为 HTTPS。
 认证方式、身份类型和部署环境枚举值不区分大小写。
+
+### HTTPS 代理
+
+默认直连。使用内置 HTTP 客户端时，可以在客户端配置文件中指定代理，也可以在启动应用前设置环境变量。SDK 在初始化时确定路由。
+
+**通过配置文件指定代理**
+
+将以下字段合并到现有 `client-config.json`，保留已有的身份认证、超时等配置，然后调用 `factory.Init(path)` 加载文件。
+
+```json
+{
+  "httpConfiguration": {
+    "useHttpsProxy": true,
+    "httpsProxy": "http://proxy.example.com:3128"
+  }
+}
+```
+
+`useHttpsProxy: true` 时优先使用文件中的地址，即使设置了环境代理也是如此。此时地址为空会直连。Squid 等 HTTP CONNECT 代理使用 `http://` 地址；如果代理入口本身使用 TLS，则填写 `https://` 地址。两种方式访问 IDaaS 时都使用 HTTPS。
+
+**通过环境变量指定代理**
+
+在文件中省略上述两个字段，或将 `useHttpsProxy` 设为 `false`，然后在启动应用前执行：
+
+```sh
+export IDAAS_USE_HTTPS_PROXY=true
+export HTTPS_PROXY="http://proxy.example.com:3128"
+```
+
+仅设置 `HTTPS_PROXY` 时默认直连。兼容旧配置：文件省略上述两个字段时，`useEnvProxy` 可覆盖环境中的启用开关。大写变量未设置时，SDK 会读取对应的小写变量并记录告警。普通 HTTP 请求和实例元数据请求始终直连；内置客户端忽略 `HTTP_PROXY` 和 `NO_PROXY`。
+
+**在 Go 代码中指定代理**
+
+如果应用已经构造了 `cfg`（`*config.IDaaSClientConfig`），可将代理单独传入工厂：
+
+```go
+enabled := true
+address := "http://proxy.example.com:3128"
+err := factory.InitWithConfigAndProxy(cfg, &config.ProxyConfiguration{
+    UseHttpsProxy: &enabled,
+    HttpsProxy:    &address,
+})
+if err != nil {
+    return err
+}
+```
+
+在 Go 代码中显式传入 `UseHttpsProxy: &enabled` 且 `enabled` 为 `false` 时强制直连。手动读文件时，使用 `config.NewConfigReader().LoadFromFileWithProxy(path)` 同时取得客户端配置和代理，再传给 `factory.InitWithConfigAndProxy`。独立换证客户端使用 `factory.NewTokenExchangeProviderWithProxy`。
 
 ### authnMethod 字段值和 authnConfiguration 字段对应关系
 
@@ -227,7 +275,7 @@ subject 类型默认为 Access Token；scope 缺省时使用提供者的默认�
 | `*NotFound`、`LoadConfigFileFailed` | 必填配置、文件路径和凭据环境变量 |
 | `InvalidScope`、`MultipleAudienceNotSupported` | scope 格式及单 audience 约束 |
 | `UnsupportedAuthenticationMethod` / `UnsupportedClientDeployEnvironment` | 上表支持的认证方式和部署环境 |
-| `DnsLookupFailed`、`ConnectTimeOut`、`ReadTimeOut` | DNS、路由、端点和超时配置 |
+| `DnsLookupFailed`、`ConnectTimeOut`、`ReadTimeOut`、`ConnectionRefused`、`ConnectError`、`ProxyError`、`ProxyConnectError`、`InvalidProxyConfiguration` | DNS、路由、代理配置或 CONNECT 协商、端点和超时配置 |
 | `TlsHandshakeFailed` | CA 链、主机名和系统时钟 |
 | `invalid_client_credential` / OAuth 拒绝 | 应用认证方式、凭据和联邦信任配置 |
 | `InvalidExpiresIn`、`InvalidExpiresAt`、`InvalidTokenType` | 令牌响应字段 |

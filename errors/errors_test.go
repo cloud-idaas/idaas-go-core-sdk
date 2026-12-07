@@ -1,6 +1,11 @@
 package errors
 
-import "testing"
+import (
+	stderrors "errors"
+	"testing"
+
+	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
+)
 
 func TestClientError(t *testing.T) {
 	err := NewClientError("TestCode", "Test message", nil)
@@ -89,6 +94,28 @@ func TestCacheError(t *testing.T) {
 
 	if err.ErrorMessage() != "Test message" {
 		t.Errorf("Expected ErrorMessage to be 'Test message', got %s", err.ErrorMessage())
+	}
+
+	sentinel := NewCacheError(constants.CachedResultStale, "stale message", nil)
+	root := NewHttpError(constants.ProxyError, "proxy failed", 502, nil).WithRequestId("req-cache-1")
+	wrapped := NewCacheError(constants.CachedResultStale, "stale message", root)
+	if !stderrors.Is(wrapped, sentinel) {
+		t.Fatal("expected wrapped CacheError to match sentinel with same code/message")
+	}
+	var httpErr *HttpError
+	if !stderrors.As(wrapped, &httpErr) || httpErr.ErrorCode() != constants.ProxyError {
+		t.Fatalf("expected Unwrap to preserve HttpError, got %v", httpErr)
+	}
+	if RequestIdOf(wrapped) != "req-cache-1" {
+		t.Fatalf("RequestIdOf(wrapped) = %q, want req-cache-1", RequestIdOf(wrapped))
+	}
+
+	otherMessage := NewCacheError(constants.CachedResultStale, "different message", nil)
+	if stderrors.Is(otherMessage, sentinel) {
+		t.Fatal("CacheErrors with same code but different message must not match")
+	}
+	if stderrors.Is(sentinel, wrapped) {
+		t.Fatal("sentinel without cause must not match target carrying non-nil cause")
 	}
 }
 

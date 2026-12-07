@@ -34,6 +34,7 @@ func Init(configPaths ...string) error {
 		return nil
 	}
 
+	var proxy *config.ProxyConfiguration
 	reader := config.NewConfigReader()
 	var cfg *config.IDaaSClientConfig
 	var err error
@@ -41,27 +42,27 @@ func Init(configPaths ...string) error {
 	switch len(configPaths) {
 	case 0:
 		// 无显式路径:走全量优先级链
-		cfg, err = reader.LoadWithPriority("")
+		cfg, proxy, err = reader.LoadWithPriorityWithProxy("")
 	case 1:
 		// 单路径:显式传入,硬失败
-		cfg, err = reader.LoadWithPriority(configPaths[0])
+		cfg, proxy, err = reader.LoadWithPriorityWithProxy(configPaths[0])
 	default:
 		// 多路径:按顺序尝试,第一个成功生效;全失败则走优先级链兜底
 		for _, p := range configPaths {
-			cfg, err = reader.LoadFromFile(p)
+			cfg, proxy, err = reader.LoadFromFileWithProxy(p)
 			if err == nil {
 				break
 			}
 		}
 		if cfg == nil {
-			cfg, err = reader.LoadWithPriority("")
+			cfg, proxy, err = reader.LoadWithPriorityWithProxy("")
 		}
 	}
 
 	if err != nil {
 		return errors.NewConfigError(constants.ClientConfigurationNotFound, "failed to load config", err)
 	}
-	return f.Initialize(cfg)
+	return f.InitializeWithProxy(cfg, proxy)
 }
 
 // InitWithConfig 从已构造的 *IDaaSClientConfig 初始化工厂。
@@ -70,6 +71,11 @@ func Init(configPaths ...string) error {
 // 幂等:已初始化时直接返回 nil。
 func InitWithConfig(cfg *config.IDaaSClientConfig) error {
 	return GetInstance().Initialize(cfg)
+}
+
+// InitWithConfigAndProxy 使用独立配置指定代理，保留原有初始化接口。
+func InitWithConfigAndProxy(cfg *config.IDaaSClientConfig, proxy *config.ProxyConfiguration) error {
+	return GetInstance().InitializeWithProxy(cfg, proxy)
 }
 
 // GetIDaaSCredentialProvider 获取默认 scope 的凭证提供者。
@@ -141,6 +147,11 @@ func GetClientId() string {
 // 未配置 HttpConfiguration 时返回 nil。
 func GetHttpConfig() *config.HttpConfiguration {
 	return GetInstance().GetHttpConfig()
+}
+
+// GetProxyConfig returns a deep copy of the active HTTPS proxy settings resolved during factory initialization.
+func GetProxyConfig() *config.ProxyConfiguration {
+	return GetInstance().GetProxyConfig()
 }
 
 // Reset 重置工厂状态。

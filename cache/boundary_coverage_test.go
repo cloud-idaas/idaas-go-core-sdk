@@ -493,6 +493,7 @@ func TestBoundary_BlockExpired_Backoff_FastFail(t *testing.T) {
 	}
 	// 首次失败应是 refreshFunc 的错(非 ErrRefreshInBackoff);若走到 backoff 路径
 	// 说明前置状态不对。此处只断言非 nil 即可,无需空分支。
+	firstErr := err
 	firstCalls := atomic.LoadInt32(&callCount)
 	if firstCalls != 1 {
 		t.Fatalf("first expired BLOCK should trigger exactly 1 doRefresh, got %d", firstCalls)
@@ -500,11 +501,15 @@ func TestBoundary_BlockExpired_Backoff_FastFail(t *testing.T) {
 
 	// 第二次 expired BLOCK 调用:仍在退避窗内(1min)→ 立即 ErrRefreshInBackoff,不再打 IdP。
 	_, err = supplier.GetWithContext(context.Background())
-	if !errors.Is(err, ErrRefreshInBackoff) {
+	if err != ErrRefreshInBackoff {
 		t.Fatalf("expected ErrRefreshInBackoff within backoff window, got %v", err)
 	}
 	if got := atomic.LoadInt32(&callCount); got != 1 {
 		t.Errorf("backoff should suppress doRefresh, callCount = %d, want 1", got)
+	}
+
+	if _, detail := supplier.GetWithContextAndCause(context.Background()); !errors.Is(detail, firstErr) || !errors.Is(detail, ErrRefreshInBackoff) {
+		t.Fatalf("退避诊断未保留刷新失败原因：%v", detail)
 	}
 
 	// 第三次:推进时钟越过退避窗 → 重试 doRefresh(再次失败)。

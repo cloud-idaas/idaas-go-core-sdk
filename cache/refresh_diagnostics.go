@@ -56,10 +56,11 @@ func refreshFailureFields(err error) (fields []interface{}) {
 
 func knownRefreshCode(code string) (class, safeCode string) {
 	switch code {
-	case constants.ConnectTimeOut, constants.ReadTimeOut:
+	case constants.ConnectTimeOut, constants.ReadTimeOut, constants.ProxyConnectError:
 		return "timeout", code
 	case constants.DnsLookupFailed, constants.TlsHandshakeFailed,
-		constants.ConnectionReset, constants.ResponseTruncated:
+		constants.ConnectionReset, constants.ConnectionRefused, constants.ConnectError,
+		constants.ProxyError, constants.ResponseTruncated:
 		return "network", code
 	case constants.AccessTokenNotFound, constants.InvalidTokenType,
 		constants.InvalidExpiresIn, constants.InvalidExpiresAt,
@@ -81,7 +82,7 @@ func knownRefreshCode(code string) (class, safeCode string) {
 		constants.CachedResultNotFound, constants.CachedResultStale,
 		constants.CachedRefreshInBackoff, constants.ConcurrentOperationFailed,
 		constants.ClientRequestCanceled, constants.ClientError, constants.ServerError,
-		constants.PluginNotFound:
+		constants.PluginNotFound, constants.InvalidProxyConfiguration:
 		return "refresh_failed", code
 	default:
 		return "refresh_failed", "RefreshFailed"

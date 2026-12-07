@@ -17,16 +17,20 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cloud-idaas/idaas-go-core-sdk/config"
 	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
 	"github.com/cloud-idaas/idaas-go-core-sdk/domain"
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
 	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
+	"github.com/cloud-idaas/idaas-go-core-sdk/logger"
 )
 
 type DefaultHttpClient struct {
-	client         *http.Client
-	connectTimeout time.Duration
-	readTimeout    time.Duration
+	client             *http.Client
+	connectTimeout     time.Duration
+	readTimeout        time.Duration
+	resolvedProxy      ResolvedProxyConfig
+	proxyConfigInvalid bool
 	// propagator 注入分布式 trace context(W3C TraceContext / B3)。
 	// nil 表示不注入(beta 默认,零回归);非 nil 时 ExecuteContext 在发起请求前
 	// 把 ctx 中的 trace 上下文写入请求头,使出站请求关联到宿主 trace。
@@ -80,6 +84,37 @@ func NewDefaultHttpClient(connectTimeoutMs, readTimeoutMs int) *DefaultHttpClien
 // NewDefaultHttpClientWithOptions 创建 DefaultHttpClient，支持自定义超时（毫秒）与是否跳过 TLS 证书校验。
 // insecureSkipVerify 仅应在测试/自签名证书的内网联调场景使用，生产环境务必保持 false。
 func NewDefaultHttpClientWithOptions(connectTimeoutMs, readTimeoutMs int, insecureSkipVerify bool) *DefaultHttpClient {
+	return NewDefaultHttpClientWithConfig(&config.HttpConfiguration{
+		ConnectTimeout:      connectTimeoutMs,
+		ReadTimeout:         readTimeoutMs,
+		UnsafeIgnoreSSLCert: insecureSkipVerify,
+	})
+}
+
+// NewDefaultHttpClientWithConfig creates a DefaultHttpClient using timeouts, TLS, and proxy settings from cfg.
+func NewDefaultHttpClientWithConfig(cfg *config.HttpConfiguration) *DefaultHttpClient {
+	client, _ := newDefaultHttpClientWithConfig(cfg, nil, false)
+	return client
+}
+
+// NewDefaultHttpClientWithConfigE creates a DefaultHttpClient and fails fast if proxy settings are invalid.
+func NewDefaultHttpClientWithConfigE(cfg *config.HttpConfiguration) (*DefaultHttpClient, error) {
+	return NewDefaultHttpClientWithProxy(cfg, nil)
+}
+
+// NewDefaultHttpClientWithProxy 用独立的代理配置构建 HTTP 客户端。
+func NewDefaultHttpClientWithProxy(cfg *config.HttpConfiguration, proxy *config.ProxyConfiguration) (*DefaultHttpClient, error) {
+	return newDefaultHttpClientWithConfig(cfg, proxy, true)
+}
+
+func newDefaultHttpClientWithConfig(cfg *config.HttpConfiguration, proxyConfig *config.ProxyConfiguration, failFast bool) (*DefaultHttpClient, error) {
+	var connectTimeoutMs, readTimeoutMs int
+	var insecureSkipVerify bool
+	if cfg != nil {
+		connectTimeoutMs = cfg.ConnectTimeout
+		readTimeoutMs = cfg.ReadTimeout
+		insecureSkipVerify = cfg.UnsafeIgnoreSSLCert
+	}
 	if connectTimeoutMs <= 0 {
 		connectTimeoutMs = constants.DefaultConnectTimeoutMs
 	}
@@ -87,6 +122,19 @@ func NewDefaultHttpClientWithOptions(connectTimeoutMs, readTimeoutMs int, insecu
 		readTimeoutMs = constants.DefaultReadTimeoutMs
 	}
 
+	resolved, resolveErr := ResolveProxyConfig(proxyConfig)
+	proxy, proxyErr := newProxyFuncFromResolved(resolved, resolveErr)
+	if failFast && proxyErr != nil {
+		if proxyErr == errInvalidProxyConfig {
+			return nil, errors.NewConfigError(constants.InvalidProxyConfiguration, "invalid HTTPS proxy URL", nil)
+		}
+		return nil, proxyErr
+	}
+
+	if proxyErr != nil {
+		// 旧构造器无法返回配置错误；禁止静默直连，并在初始化时给出脱敏告警。
+		logger.Default().Warn(context.Background(), "invalid HTTPS proxy configuration; HTTPS requests requiring proxy routing will fail", "event", "http.proxy.invalidConfiguration")
+	}
 	connectTimeout := time.Duration(connectTimeoutMs) * time.Millisecond
 	readTimeout := time.Duration(readTimeoutMs) * time.Millisecond
 
@@ -107,15 +155,41 @@ func NewDefaultHttpClientWithOptions(connectTimeoutMs, readTimeoutMs int, insecu
 			MinVersion:         tls.VersionTLS12,
 			InsecureSkipVerify: insecureSkipVerify,
 		},
+		Proxy: proxy,
 	}
 	return &DefaultHttpClient{
-		connectTimeout: connectTimeout, readTimeout: readTimeout,
+		connectTimeout:     connectTimeout,
+		readTimeout:        readTimeout,
+		resolvedProxy:      resolved,
+		proxyConfigInvalid: proxyErr != nil,
 		client: &http.Client{
 			Timeout:       0,
 			Transport:     transport,
 			CheckRedirect: secureCheckRedirect,
 		},
+	}, nil
+}
+
+// ResolvedProxyConfig returns a frozen snapshot of the effective proxy routing configuration
+// selected when this client was initialized.
+func (c *DefaultHttpClient) ResolvedProxyConfig() *config.ProxyConfiguration {
+	if c == nil || c.proxyConfigInvalid {
+		return nil
 	}
+	return c.resolvedProxy.Snapshot()
+}
+
+// Snapshot 仅复制生效的代理开关和地址，供后续客户端复用。
+func (r ResolvedProxyConfig) Snapshot() *config.ProxyConfiguration {
+	enabled := r.UseHttpsProxy
+	snapshot := &config.ProxyConfiguration{
+		UseHttpsProxy: &enabled,
+	}
+	if enabled {
+		httpsProxy := r.HttpsProxy
+		snapshot.HttpsProxy = &httpsProxy
+	}
+	return snapshot
 }
 
 // RequireVerifiedTLS rejects a built-in transport configured to skip peer verification.
@@ -173,9 +247,10 @@ func (c *DefaultHttpClient) ExecuteContext(ctx context.Context, request *domain.
 	phase := newRequestPhases(cancel, connect, read)
 	defer phase.close()
 	ctx = httptrace.WithClientTrace(budgetCtx, &httptrace.ClientTrace{
-		GetConn:      func(string) { phase.beginConnect() },
-		GotConn:      func(httptrace.GotConnInfo) { phase.advance(1, read) },
-		WroteRequest: func(httptrace.WroteRequestInfo) { phase.advance(2, read) },
+		GetConn:           func(string) { phase.beginConnect() },
+		GotConn:           func(httptrace.GotConnInfo) { phase.markGotConn(); phase.advance(1, read) },
+		TLSHandshakeStart: func() { phase.markTLSStart() },
+		WroteRequest:      func(httptrace.WroteRequestInfo) { phase.advance(2, read) },
 	})
 	var req *http.Request
 	var err error
@@ -257,10 +332,24 @@ func (c *DefaultHttpClient) ExecuteContext(ctx context.Context, request *domain.
 
 	resp, err := c.client.Do(req)
 	if err != nil {
+		usedProxy := isProxyConnectError(err)
+		beforeTLS := !phase.hasGotConn() && phase.tlsHandshakesStarted() == 0
+		if transport, ok := c.client.Transport.(*http.Transport); ok && transport.Proxy != nil && !phase.hasGotConn() {
+			if proxyURL, proxyErr := transport.Proxy(req); proxyURL != nil || proxyErr != nil {
+				usedProxy = true
+				// HTTPS 代理的第一次握手属于代理，第二次才属于目标服务。
+				if proxyURL != nil && strings.EqualFold(proxyURL.Scheme, "https") {
+					beforeTLS = phase.tlsHandshakesStarted() < 2
+				}
+			}
+		}
 		if code := phase.timeoutCode(); code != "" {
+			if code == constants.ConnectTimeOut && usedProxy && beforeTLS {
+				return nil, newHTTPFailure(constants.ProxyConnectError, "Proxy connection timed out", 0, context.DeadlineExceeded)
+			}
 			return nil, newHTTPFailure(code, "HTTP phase deadline exceeded", 0, context.DeadlineExceeded)
 		}
-		return nil, classifyHttpError(err)
+		return nil, classifyHttpErrorWithContext(err, usedProxy, beforeTLS)
 	}
 	defer resp.Body.Close()
 
@@ -316,14 +405,37 @@ func (c *DefaultHttpClient) CloseIdleConnections() {
 	c.client.CloseIdleConnections()
 }
 
+func isProxyConnectError(err error) bool {
+	var opErr *net.OpError
+	return stderrors.As(err, &opErr) && opErr.Op == "proxyconnect"
+}
+
 // classifyHttpError 把 client.Do 返回的错误按根因归类为具体错误码。
 // 原实现一律标为 ConnectTimeOut，DNS/TLS/RST/EOF 全被误标，导致排查方向错误
 // （TLS 证书错误重试无意义、DNS 故障应查网络而非超时）。
-// 分类优先级（从最具体到最通用）：context 取消 → TLS（x509 证书校验 / tls.RecordHeader）→ DNS → RST → 超时 → 兜底。
+// 分类优先级（从最具体到最通用）：proxy 配置错误 → context 取消 → 代理连接 → TLS（x509 证书校验 / tls.RecordHeader）→ DNS → RST → 超时 → 兜底。
 // Go 1.18 约束：tls.CertificateVerificationError (1.20) 不可用，退回 x509 错误类型断言。
 func classifyHttpError(err error) error {
+	return classifyHttpErrorWithContext(err, false, false)
+}
+
+func classifyHttpErrorWithContext(err error, usedProxy, beforeTLS bool) error {
+	var cfgErr *errors.ConfigError
+	if stderrors.As(err, &cfgErr) {
+		return cfgErr
+	}
+	if stderrors.Is(err, errInvalidProxyConfig) {
+		return newHTTPFailure(constants.ProxyError, "Invalid proxy configuration", 0, err)
+	}
 	if stderrors.Is(err, context.Canceled) {
 		return newHTTPFailure(constants.ClientError, "request cancelled by context", 0, err)
+	}
+	if isProxyConnectError(err) || (usedProxy && beforeTLS) {
+		var netErr net.Error
+		if stderrors.As(err, &netErr) && netErr.Timeout() {
+			return newHTTPFailure(constants.ProxyConnectError, "Proxy connection timed out", 0, err)
+		}
+		return newHTTPFailure(constants.ProxyError, "Proxy connection or tunnel negotiation failed", 0, err)
 	}
 	if stderrors.Is(err, context.DeadlineExceeded) {
 		return newHTTPFailure(constants.ConnectTimeOut, "request deadline exceeded", 0, err)
@@ -340,7 +452,7 @@ func classifyHttpError(err error) error {
 	// tls.RecordHeaderError：目标端点返回了非 TLS 数据（如 HTTPS 端口实际服务 HTTP），
 	// 导致 TLS 握手在读取 record header 阶段失败。归为 TlsHandshakeFailed 而非兜底 ClientError。
 	var recordHeaderErr tls.RecordHeaderError
-	if stderrors.As(err, &recordHeaderErr) {
+	if stderrors.As(err, &recordHeaderErr) || strings.Contains(err.Error(), "remote error: tls:") {
 		return newHTTPFailure(constants.TlsHandshakeFailed, "TLS handshake failed", 0, err)
 	}
 
@@ -351,6 +463,17 @@ func classifyHttpError(err error) error {
 			if stderrors.As(err, &dnsErr) {
 				return newHTTPFailure(constants.DnsLookupFailed, "DNS resolution failed", 0, err)
 			}
+			if stderrors.Is(opErr.Err, syscall.ECONNREFUSED) {
+				return newHTTPFailure(constants.ConnectionRefused, "connection refused", 0, err)
+			}
+			if isConnectionReset(opErr.Err) {
+				return newHTTPFailure(constants.ConnectionReset, "connection reset by peer", 0, err)
+			}
+			var netErr net.Error
+			if stderrors.As(err, &netErr) && netErr.Timeout() {
+				return newHTTPFailure(constants.ConnectTimeOut, "connection timed out", 0, err)
+			}
+			return newHTTPFailure(constants.ConnectError, "connection failed", 0, err)
 		}
 		// Transport.Do can encounter RST while reading response headers or
 		// writing a request, before the response-body classifier is reached.

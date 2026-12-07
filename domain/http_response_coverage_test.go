@@ -112,7 +112,7 @@ func TestHeaderRequestId_CaseInsensitive(t *testing.T) {
 					tt.header: {tt.value},
 				},
 			}
-			if got := r.headerRequestId(); got != tt.value {
+			if got := r.RequestId(); got != tt.value {
 				t.Errorf("headerRequestId() = %q, want %q", got, tt.value)
 			}
 		})
@@ -126,7 +126,7 @@ func TestHeaderRequestId_FirstNonEmptyInList(t *testing.T) {
 			"X-Request-Id": {"", "second-val", "third-val"},
 		},
 	}
-	if got := r.headerRequestId(); got != "second-val" {
+	if got := r.RequestId(); got != "second-val" {
 		t.Errorf("headerRequestId() = %q, want %q", got, "second-val")
 	}
 }
@@ -140,7 +140,7 @@ func TestHeaderRequestId_AllEmptyVals(t *testing.T) {
 			"Content-Type":    {"application/json"},
 		},
 	}
-	if got := r.headerRequestId(); got != "fallback" {
+	if got := r.RequestId(); got != "fallback" {
 		t.Errorf("headerRequestId() = %q, want %q", got, "fallback")
 	}
 }
@@ -152,7 +152,7 @@ func TestHeaderRequestId_NoMatchingHeader(t *testing.T) {
 			"Content-Type": {"application/json"},
 		},
 	}
-	if got := r.headerRequestId(); got != "" {
+	if got := r.RequestId(); got != "" {
 		t.Errorf("headerRequestId() = %q, want empty", got)
 	}
 }
@@ -160,7 +160,7 @@ func TestHeaderRequestId_NoMatchingHeader(t *testing.T) {
 // TestHeaderRequestId_EmptyHeaders 空头部 map。
 func TestHeaderRequestId_EmptyHeaders(t *testing.T) {
 	r := &HttpResponse{Headers: map[string][]string{}}
-	if got := r.headerRequestId(); got != "" {
+	if got := r.RequestId(); got != "" {
 		t.Errorf("headerRequestId() = %q, want empty", got)
 	}
 }
@@ -168,7 +168,7 @@ func TestHeaderRequestId_EmptyHeaders(t *testing.T) {
 // TestHeaderRequestId_NilHeaders nil headers map。
 func TestHeaderRequestId_NilHeaders(t *testing.T) {
 	r := &HttpResponse{}
-	if got := r.headerRequestId(); got != "" {
+	if got := r.RequestId(); got != "" {
 		t.Errorf("headerRequestId() = %q, want empty", got)
 	}
 }
@@ -178,7 +178,7 @@ func TestHeaderRequestId_NilHeaders(t *testing.T) {
 // TestBodyRequestId_SnakeCase snake_case。
 func TestBodyRequestId_SnakeCase(t *testing.T) {
 	r := &HttpResponse{Body: []byte(`{"request_id":"snake-val"}`)}
-	if got := r.bodyRequestId(); got != "snake-val" {
+	if got := r.bodyRequestId(nil); got != "snake-val" {
 		t.Errorf("bodyRequestId() = %q, want %q", got, "snake-val")
 	}
 }
@@ -186,7 +186,7 @@ func TestBodyRequestId_SnakeCase(t *testing.T) {
 // TestBodyRequestId_CamelCase camelCase。
 func TestBodyRequestId_CamelCase(t *testing.T) {
 	r := &HttpResponse{Body: []byte(`{"requestId":"camel-val"}`)}
-	if got := r.bodyRequestId(); got != "camel-val" {
+	if got := r.bodyRequestId(nil); got != "camel-val" {
 		t.Errorf("bodyRequestId() = %q, want %q", got, "camel-val")
 	}
 }
@@ -194,7 +194,7 @@ func TestBodyRequestId_CamelCase(t *testing.T) {
 // TestBodyRequestId_SnakeTakesPriority 两个字段都有时 snake_case 优先。
 func TestBodyRequestId_SnakeTakesPriority(t *testing.T) {
 	r := &HttpResponse{Body: []byte(`{"request_id":"snake","requestId":"camel"}`)}
-	if got := r.bodyRequestId(); got != "snake" {
+	if got := r.bodyRequestId(nil); got != "snake" {
 		t.Errorf("bodyRequestId() = %q, want %q (snake_case takes priority)", got, "snake")
 	}
 }
@@ -202,7 +202,7 @@ func TestBodyRequestId_SnakeTakesPriority(t *testing.T) {
 // TestBodyRequestId_NoMatchingField body 里没有 requestId 字段。
 func TestBodyRequestId_NoMatchingField(t *testing.T) {
 	r := &HttpResponse{Body: []byte(`{"error":"invalid","message":"bad request"}`)}
-	if got := r.bodyRequestId(); got != "" {
+	if got := r.bodyRequestId(nil); got != "" {
 		t.Errorf("bodyRequestId() = %q, want empty", got)
 	}
 }
@@ -210,7 +210,7 @@ func TestBodyRequestId_NoMatchingField(t *testing.T) {
 // TestBodyRequestId_EmptyBody 空 body。
 func TestBodyBodyRequestId_EmptyBody(t *testing.T) {
 	r := &HttpResponse{Body: nil}
-	if got := r.bodyRequestId(); got != "" {
+	if got := r.bodyRequestId(nil); got != "" {
 		t.Errorf("bodyRequestId() = %q, want empty", got)
 	}
 }
@@ -218,7 +218,7 @@ func TestBodyBodyRequestId_EmptyBody(t *testing.T) {
 // TestBodyRequestId_WhitespaceOnly 只有空白。
 func TestBodyRequestId_WhitespaceOnly(t *testing.T) {
 	r := &HttpResponse{Body: []byte("   \n  ")}
-	if got := r.bodyRequestId(); got != "" {
+	if got := r.bodyRequestId(nil); got != "" {
 		t.Errorf("bodyRequestId() = %q, want empty", got)
 	}
 }
@@ -226,7 +226,7 @@ func TestBodyRequestId_WhitespaceOnly(t *testing.T) {
 // TestBodyRequestId_NonJSON 非 JSON body。
 func TestBodyRequestId_NonJSON(t *testing.T) {
 	r := &HttpResponse{Body: []byte("<html>not json</html>")}
-	if got := r.bodyRequestId(); got != "" {
+	if got := r.bodyRequestId(nil); got != "" {
 		t.Errorf("bodyRequestId() = %q, want empty", got)
 	}
 }
@@ -234,7 +234,7 @@ func TestBodyRequestId_NonJSON(t *testing.T) {
 // TestBodyRequestId_ArrayNotObject JSON 数组不是对象。
 func TestBodyRequestId_ArrayNotObject(t *testing.T) {
 	r := &HttpResponse{Body: []byte(`[1,2,3]`)}
-	if got := r.bodyRequestId(); got != "" {
+	if got := r.bodyRequestId(nil); got != "" {
 		t.Errorf("bodyRequestId() = %q, want empty", got)
 	}
 }
@@ -242,7 +242,7 @@ func TestBodyRequestId_ArrayNotObject(t *testing.T) {
 // TestBodyRequestId_InvalidJSON 起始字符是 { 但内容不是合法 JSON。
 func TestBodyRequestId_InvalidJSON(t *testing.T) {
 	r := &HttpResponse{Body: []byte(`{this is not json}`)}
-	if got := r.bodyRequestId(); got != "" {
+	if got := r.bodyRequestId(nil); got != "" {
 		t.Errorf("bodyRequestId() = %q, want empty", got)
 	}
 }
@@ -250,7 +250,7 @@ func TestBodyRequestId_InvalidJSON(t *testing.T) {
 // TestBodyRequestId_WithWhitespace 前后空白的合法 JSON。
 func TestBodyRequestId_WithWhitespace(t *testing.T) {
 	r := &HttpResponse{Body: []byte(`  {"request_id":"padded"}  `)}
-	if got := r.bodyRequestId(); got != "padded" {
+	if got := r.bodyRequestId(nil); got != "padded" {
 		t.Errorf("bodyRequestId() = %q, want %q", got, "padded")
 	}
 }
@@ -258,7 +258,7 @@ func TestBodyRequestId_WithWhitespace(t *testing.T) {
 // TestBodyRequestId_BothEmpty 两个字段都为空串。
 func TestBodyRequestId_BothEmpty(t *testing.T) {
 	r := &HttpResponse{Body: []byte(`{"request_id":"","requestId":""}`)}
-	if got := r.bodyRequestId(); got != "" {
+	if got := r.bodyRequestId(nil); got != "" {
 		t.Errorf("bodyRequestId() = %q, want empty", got)
 	}
 }
@@ -272,7 +272,7 @@ func TestBodyRequestId_LargeBody(t *testing.T) {
 	}
 	oversized[0] = '{'
 	r := &HttpResponse{Body: oversized}
-	if got := r.bodyRequestId(); got != "" {
+	if got := r.bodyRequestId(nil); got != "" {
 		t.Errorf("bodyRequestId() on oversized body = %q, want empty", got)
 	}
 }
@@ -297,7 +297,7 @@ func TestFirstNonEmpty(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := firstNonEmpty(tt.values); got != tt.want {
+			if got := firstMatching(tt.values, nil); got != tt.want {
 				t.Errorf("firstNonEmpty(%v) = %q, want %q", tt.values, got, tt.want)
 			}
 		})

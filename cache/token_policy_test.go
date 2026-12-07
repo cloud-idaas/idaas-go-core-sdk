@@ -192,7 +192,7 @@ func TestTokenPolicyDeliveryRecheck(t *testing.T) {
 	if r, e := s.Get(); e == nil || r != nil {
 		t.Fatal("deadline equality at delivery accepted")
 	}
-	if r, e := s.tokenDelivery(nil, nil, false); r != nil || e != ErrNilRefreshResult {
+	if r, e := s.tokenDelivery(nil, nil, false, false); r != nil || e != ErrNilRefreshResult {
 		t.Fatal(r, e)
 	}
 }
@@ -232,7 +232,7 @@ func TestTokenPolicyAsyncRejectionInvalidatesSnapshots(t *testing.T) {
 	if got, err := s.Get(); got != nil || err != denial {
 		t.Fatal("backoff did not return the original refusal", err)
 	}
-	if got, err := s.tokenDelivery(old, nil, false); got != nil || err != denial {
+	if got, err := s.tokenDelivery(old, nil, false, false); got != nil || err != denial {
 		t.Fatal("an earlier snapshot bypassed the committed refusal", err)
 	}
 	if atomic.LoadInt32(&calls) != 1 {
@@ -242,11 +242,11 @@ func TestTokenPolicyAsyncRejectionInvalidatesSnapshots(t *testing.T) {
 	if got, err := s.Get(); got == nil || got.Value != "new" || err != nil {
 		t.Fatal("did not recover after the backoff", err)
 	}
-	if got, err := s.tokenDelivery(old, nil, false); got == nil || got.Value != "new" || err != nil {
+	if got, err := s.tokenDelivery(old, nil, false, false); got == nil || got.Value != "new" || err != nil {
 		t.Fatal("an earlier snapshot bypassed the successful refresh", err)
 	}
 	s.Invalidate()
-	if got, err := s.tokenDelivery(old, nil, false); got != nil || err != ErrRefreshInvalidated {
+	if got, err := s.tokenDelivery(old, nil, false, false); got != nil || err != ErrRefreshInvalidated {
 		t.Fatal("an earlier snapshot bypassed invalidation", err)
 	}
 }
@@ -259,5 +259,21 @@ func TestTokenRefreshWindowOrdering(t *testing.T) {
 				t.Fatalf("ttl=%d result=%v err=%v", ttl, r, e)
 			}
 		}
+	}
+}
+
+func TestTokenBackoffDiagnosticPreservesLegacySentinel(t *testing.T) {
+	now := time.Now()
+	failure := errors.New("refresh failed")
+	s := NewCachedResultSupplier(func(context.Context) (*RefreshResult[string], error) { return nil, failure }, enums.StaleValueBehaviorRefresh).WithTokenPolicy(enums.FailureModeStrict)
+	s.cachedResult = &RefreshResult[string]{Value: "old", StaleTime: now.Add(-time.Minute), ExpiresAt: now.Add(-time.Second)}
+	if _, err := s.Get(); err != failure {
+		t.Fatal(err)
+	}
+	if _, err := s.Get(); err != ErrRefreshInBackoff {
+		t.Fatalf("旧接口的退避哨兵已改变：%v", err)
+	}
+	if result, err := s.GetWithContextAndCause(context.Background()); result != nil || !errors.Is(err, ErrRefreshInBackoff) || !errors.Is(err, failure) {
+		t.Fatalf("详细错误缺失或返回过期值：%v", err)
 	}
 }

@@ -42,6 +42,23 @@ func newParityFactory(t *testing.T, client *parityHTTP) *IDaaSCredentialProvider
 	t.Cleanup(f.Reset)
 	return f
 }
+func TestCustomClientWithoutProxySnapshotIgnoresProxyEnvironment(t *testing.T) {
+	t.Setenv("IDAAS_USE_HTTPS_PROXY", "invalid")
+	f := newParityFactory(t, &parityHTTP{})
+	if err := f.Initialize(validTestConfig()); err != nil {
+		t.Fatal(err)
+	}
+	if f.GetProxyConfig() != nil {
+		t.Fatal("自定义客户端未提供快照时不应推断代理配置")
+	}
+}
+
+type parityProxyHTTP struct{ *parityHTTP }
+
+func (*parityProxyHTTP) ResolvedProxyConfig() *config.ProxyConfiguration {
+	return &config.ProxyConfiguration{}
+}
+
 func TestParityInitReadinessRetryAndScopes(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	var calls int32
@@ -58,9 +75,13 @@ func TestParityInitReadinessRetryAndScopes(t *testing.T) {
 		return client.factoryHTTPFixture.ExecuteContext(ctx, r)
 	}
 	f := newParityFactory(t, client)
+	f.WithHttpClient(&parityProxyHTTP{client})
 	done := make(chan error, 1)
 	go func() { done <- f.Initialize(validTestConfig()) }()
 	<-entered
+	if f.GetProxyConfig() != nil {
+		t.Error("预热完成前返回了代理快照")
+	}
 	if f.IsInitialized() {
 		t.Fatal("ready before first token")
 	}
@@ -70,6 +91,9 @@ func TestParityInitReadinessRetryAndScopes(t *testing.T) {
 	close(release)
 	if e := <-done; e != nil {
 		t.Fatal(e)
+	}
+	if f.GetProxyConfig() == nil {
+		t.Fatal("预热成功后缺少代理快照")
 	}
 	if !f.IsInitialized() {
 		t.Fatal("not ready")

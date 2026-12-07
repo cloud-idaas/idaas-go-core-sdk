@@ -85,9 +85,19 @@ const (
 	// 涵盖 x509.UnknownAuthorityError / CertificateInvalidError / HostnameError，
 	// 对调用方而言处置动作是"检查 CA 证书链 / 端点证书 / 时钟偏移"，与超时完全不同。
 	TlsHandshakeFailed = "TlsHandshakeFailed"
+	// ProxyError 代理配置非法或代理隧道协商失败。
+	ProxyError = "ProxyError"
+	// ProxyConnectError 连接代理服务器超时。
+	ProxyConnectError = "ProxyConnectError"
+	// InvalidProxyConfiguration 代理开关环境变量等配置值非法。
+	InvalidProxyConfiguration = "InvalidProxyConfiguration"
 	// ConnectionReset 连接被对端重置 (TCP RST)。
 	// 通常是服务端主动断开 / 负载均衡健康检查剔除，可重试但不应误标为超时。
 	ConnectionReset = "ConnectionReset"
+	// ConnectionRefused 目标端拒绝连接 (ECONNREFUSED)。
+	ConnectionRefused = "ConnectionRefused"
+	// ConnectError 建立底层连接失败。
+	ConnectError = "ConnectError"
 	// ResponseTruncated 响应体被意外截断 (io.ErrUnexpectedEOF / io.EOF before Content-Length)。
 	// 与 ReadTimeOut 不同：超时是"读了一段时间还没读完"，截断是"对端在发完之前关了连接"。
 	ResponseTruncated = "ResponseTruncated"

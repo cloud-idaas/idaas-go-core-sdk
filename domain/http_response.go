@@ -3,6 +3,7 @@ package domain
 import (
 	"bytes"
 	"encoding/json"
+	"sort"
 	"strings"
 
 	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
@@ -40,43 +41,50 @@ const maxRequestIdProbeBody = 64 * 1024
 // 取不到时返回空串，**不返回 error**：requestId 是排障辅助信息，
 // 绝不能因为它缺失或格式异常而让主流程失败。
 func (r *HttpResponse) RequestId() string {
+	return r.RequestIdMatching(nil)
+}
+
+// RequestIdMatching 返回首个通过校验的非空请求 ID。专用响应头优先于通用响应头及响应体。
+// accept 为 nil 时接受所有非空值，与 RequestId 一致。
+func (r *HttpResponse) RequestIdMatching(accept func(string) bool, preferredHeaders ...string) string {
 	if r == nil {
 		return ""
 	}
-	if id := r.headerRequestId(); id != "" {
-		return id
+	for _, name := range preferredHeaders {
+		if id := r.headerRequestId(name, accept); id != "" {
+			return id
+		}
 	}
-	return r.bodyRequestId()
+	for _, name := range []string{constants.HeaderXRequestId, constants.HeaderXRequestIdAlt} {
+		if id := r.headerRequestId(name, accept); id != "" {
+			return id
+		}
+	}
+	return r.bodyRequestId(accept)
 }
 
-// headerRequestId 大小写不敏感地查响应头。
-//
-// net/http 会把 header key 规范化成 Canonical-Form，但 Headers 是一个裸 map，
-// 也可能由 mock 或其它 HttpClient 实现填充，不能假定已规范化。
-func (r *HttpResponse) headerRequestId() string {
-	if len(r.Headers) == 0 {
-		return ""
+// 优先按精确名称读取；自定义客户端返回不同大小写的重复头时按固定顺序回退。
+func (r *HttpResponse) headerRequestId(want string, accept func(string) bool) string {
+	if id := firstMatching(r.Headers[want], accept); id != "" {
+		return id
 	}
-	for _, want := range []string{constants.HeaderXRequestId, constants.HeaderXRequestIdAlt} {
-		// 先走一次精确命中，常见情况下可省掉整表遍历
-		if vs, ok := r.Headers[want]; ok {
-			if v := firstNonEmpty(vs); v != "" {
-				return v
-			}
+	var names []string
+	for k := range r.Headers {
+		if k != want && strings.EqualFold(k, want) {
+			names = append(names, k)
 		}
-		for k, vs := range r.Headers {
-			if strings.EqualFold(k, want) {
-				if v := firstNonEmpty(vs); v != "" {
-					return v
-				}
-			}
+	}
+	sort.Strings(names)
+	for _, k := range names {
+		if id := firstMatching(r.Headers[k], accept); id != "" {
+			return id
 		}
 	}
 	return ""
 }
 
 // bodyRequestId 从 JSON 响应体里取 requestId（与 Java SDK 对齐）。
-func (r *HttpResponse) bodyRequestId() string {
+func (r *HttpResponse) bodyRequestId(accept func(string) bool) string {
 	body := bytes.TrimSpace(r.Body)
 	// 只处理 JSON 对象；非 JSON（HTML 错误页、空体）直接放弃，不浪费一次解析
 	if len(body) == 0 || len(body) > maxRequestIdProbeBody || body[0] != '{' {
@@ -93,15 +101,12 @@ func (r *HttpResponse) bodyRequestId() string {
 		// 解析失败是完全可以接受的：body 可能根本不是我们认识的结构。
 		return ""
 	}
-	if probe.Snake != "" {
-		return probe.Snake
-	}
-	return probe.Camel
+	return firstMatching([]string{probe.Snake, probe.Camel}, accept)
 }
 
-func firstNonEmpty(values []string) string {
+func firstMatching(values []string, accept func(string) bool) string {
 	for _, v := range values {
-		if v != "" {
+		if v != "" && (accept == nil || accept(v)) {
 			return v
 		}
 	}

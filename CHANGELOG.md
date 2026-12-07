@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-Target: **v0.1.0-beta.4**. See [configuration and migration](docs/core-parity-migration.md).
+Target: **v0.1.1-beta.0**. See [configuration and migration](docs/core-parity-migration.md).
 
 ### Added
 
@@ -14,9 +14,12 @@ Target: **v0.1.0-beta.4**. See [configuration and migration](docs/core-parity-mi
 - STRICT/LENIENT token policies, lifecycle listeners and scope-isolated caches.
 - Configurable hostname/application User-Agent metadata and dependent-module composition.
 - Context-aware HTTP/source calls and trace propagation.
+- File-based `httpConfiguration.useHttpsProxy` / `httpsProxy` routing (with JSON disabled fallback to environment variables), `IDAAS_USE_HTTPS_PROXY` / `httpConfiguration.useEnvProxy` environment fallback (`HTTPS_PROXY`, with lowercase `idaas_use_https_proxy` / `https_proxy` fallback warning and IMDS IPv4/IPv6 direct bypass including `[fd20:ce::254]`), `factory.GetProxyConfig()` frozen snapshot sharing, `GetWithContextAndCause` for underlying refresh errors while legacy calls retain the original `ErrStaleCredentialReturned` sentinel, and `ProxyError` / `ProxyConnectError` / `ConnectionRefused` / `ConnectError` / `InvalidProxyConfiguration` classification.
 - Open-source CI, release validation, runnable samples and integration tests.
 
 ### Changed
+
+- Proxy fields in JSON are now validated during configuration loading. Previously unknown keys could be ignored. Use a JSON boolean for `useEnvProxy` (omit it instead of supplying `null`), a boolean or `null` for `useHttpsProxy`, and a string or `null` for `httpsProxy`. A file proxy URL requires an HTTP or HTTPS scheme. Only the environment variable accepts a bare `host:port`. The environment enable switch accepts `true` or `false` (case-insensitive), and an empty switch disables it.
 
 - Machine initialization and first acquisition for a new scope synchronously fetch a valid token.
   Failures are retryable; equivalent scopes share one acquisition.

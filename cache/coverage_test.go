@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -558,12 +559,27 @@ func TestGetWithContext_Expired_RefreshFail(t *testing.T) {
 	// 换回失败的 refreshFunc
 	supplier.refreshFunc = refreshFunc
 
-	result2, err := supplier.GetWithContext(context.Background())
+	result2, err := supplier.GetWithContextAndCause(context.Background())
 	if result2 == nil || result2.Value != "cached" {
 		t.Errorf("expired Refresh-fail should return cached value, got %v", result2)
 	}
 	if err == nil {
 		t.Error("expired Refresh-fail should return ErrStaleCredentialReturned")
+	}
+	if !errors.Is(err, ErrStaleCredentialReturned) {
+		t.Errorf("expected errors.Is(err, ErrStaleCredentialReturned), got %v", err)
+	}
+	if !strings.Contains(err.Error(), "refresh failed") {
+		t.Errorf("expected underlying refresh cause to be retained, got %v", err)
+	}
+	if _, backoffErr := supplier.GetWithContextAndCause(context.Background()); !errors.Is(backoffErr, ErrStaleCredentialReturned) || !strings.Contains(backoffErr.Error(), "refresh failed") {
+		t.Errorf("expected backoff stale error to retain cause and match ErrStaleCredentialReturned, got %v", backoffErr)
+	}
+	if _, legacyErr := supplier.Get(); legacyErr != ErrStaleCredentialReturned {
+		t.Fatalf("旧接口未返回原哨兵：%v", legacyErr)
+	}
+	if errors.Is(ErrRefreshInvalidated, ErrRefreshWaitTimeout) {
+		t.Fatal("unrelated sentinel CacheErrors sharing error code must not match")
 	}
 }
 

@@ -110,3 +110,16 @@ func (h *HttpConfiguration) UnmarshalJSON(data []byte) error {
 
 	return nil
 }
+
+// Clone 复制 HTTP 配置，避免调用方共享可变的主机名开关。
+func (h *HttpConfiguration) Clone() *HttpConfiguration {
+	if h == nil {
+		return nil
+	}
+	copied := *h
+	if h.UserAgentHostnameEnabled != nil {
+		v := *h.UserAgentHostnameEnabled
+		copied.UserAgentHostnameEnabled = &v
+	}
+	return &copied
+}
