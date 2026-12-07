@@ -122,7 +122,7 @@ Repeated initialization is a no-op; call `factory.Reset()` before changing confi
 | `deviceAuthorizationEndpoint` | Required for `HUMAN` |
 | `openApiEndpoint` | Required only by plugins that call EIAM OpenAPI |
 | `developerApiEndpoint` | Optional Developer API endpoint |
-| `httpConfiguration` | Optional; `connectTimeout`/`readTimeout` are milliseconds, default 5000/10000, allowed range 2000–60000; absent or zero uses the default |
+| `httpConfiguration` | Optional; `connectTimeout`/`readTimeout` are milliseconds, default 5000/10000, allowed range 2000–60000; absent or zero uses the default. See [HTTPS proxy](#https-proxy) for proxy setup. |
 | `failureMode` | In the shared-refresh waiting phase, default `LENIENT` may return a still-valid fallback. `STRICT` reports failure. Both modes reject expired tokens and invalidate an application token on a definitive HUMAN federation refusal |
 | `allowInsecureEndpoint` | Defaults to `false`. CLIENT can enable explicit HTTP for local testing. HUMAN requires `false`. |
 | `httpConfiguration.unsafeIgnoreSslCert` | Defaults to `false`. CLIENT can disable certificate verification for local testing. HUMAN requires `false`. |
@@ -133,6 +133,54 @@ with the same audience in both items. `.all` covers only permissions already gra
 
 Keep both insecure options disabled in production. Bare endpoint hostnames are completed with HTTPS.
 Authentication, identity and deployment enum values are case-insensitive.
+
+### HTTPS proxy
+
+The built-in HTTP client connects directly by default. Configure a proxy in the client configuration file or set environment variables before starting the application. The SDK selects the route at initialization.
+
+**Set a proxy in the configuration file**
+
+Merge these fields into the existing `httpConfiguration` in `client-config.json`, keeping your authentication and timeout settings. Load the file with `factory.Init(path)`.
+
+```json
+{
+  "httpConfiguration": {
+    "useHttpsProxy": true,
+    "httpsProxy": "http://proxy.example.com:3128"
+  }
+}
+```
+
+With `useHttpsProxy: true`, the file address takes precedence over the environment. An empty address selects a direct connection. Use an `http://` address for an HTTP CONNECT proxy such as Squid, or `https://` if the proxy endpoint itself uses TLS. In both cases the request to IDaaS uses HTTPS.
+
+**Set a proxy through the environment**
+
+Omit both proxy fields from the file or set `useHttpsProxy` to `false`. Set these variables before starting the application:
+
+```sh
+export IDAAS_USE_HTTPS_PROXY=true
+export HTTPS_PROXY="http://proxy.example.com:3128"
+```
+
+Setting only `HTTPS_PROXY` leaves the default route direct. For older configurations that omit both file proxy fields, `useEnvProxy` can override the environment switch. When an uppercase variable is unset, the SDK checks its lowercase equivalent and logs a warning. HTTP destinations and instance metadata always use direct connections. The built-in client ignores `HTTP_PROXY` and `NO_PROXY`.
+
+**Set a proxy in Go**
+
+If the application already builds its own `cfg` of type `*config.IDaaSClientConfig`, pass the proxy settings separately:
+
+```go
+enabled := true
+address := "http://proxy.example.com:3128"
+err := factory.InitWithConfigAndProxy(cfg, &config.ProxyConfiguration{
+    UseHttpsProxy: &enabled,
+    HttpsProxy:    &address,
+})
+if err != nil {
+    return err
+}
+```
+
+Passing `UseHttpsProxy: &enabled` with `enabled` set to `false` in Go explicitly selects a direct connection. To read the file yourself, call `config.NewConfigReader().LoadFromFileWithProxy(path)` and pass both returned configurations to `factory.InitWithConfigAndProxy`. For a standalone token exchange client, use `factory.NewTokenExchangeProviderWithProxy`.
 
 ### authnMethod Values and authnConfiguration Field Mapping
 
@@ -232,7 +280,7 @@ Delegation requires an explicit actor type; see [authentication and exchange](do
 | `*NotFound`, `LoadConfigFileFailed` | Required configuration, file path and credential environment variables |
 | `InvalidScope`, `MultipleAudienceNotSupported` | Scope format and single audience |
 | `UnsupportedAuthenticationMethod` / `UnsupportedClientDeployEnvironment` | Supported method and environment in the table above |
-| `DnsLookupFailed`, `ConnectTimeOut`, `ReadTimeOut` | DNS, routing, endpoint and configured timeouts |
+| `DnsLookupFailed`, `ConnectTimeOut`, `ReadTimeOut`, `ConnectionRefused`, `ConnectError`, `ProxyError`, `ProxyConnectError`, `InvalidProxyConfiguration` | DNS, routing, proxy configuration/CONNECT negotiation, endpoint and configured timeouts |
 | `TlsHandshakeFailed` | CA chain, hostname and clock |
 | `invalid_client_credential` / OAuth rejection | Application authentication method, credential and federation trust |
 | `InvalidExpiresIn`, `InvalidExpiresAt`, `InvalidTokenType` | Token response fields |

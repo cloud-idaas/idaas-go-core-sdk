@@ -20,16 +20,17 @@ import (
 
 // IDaaSCredentialProviderFactory 凭证提供者工厂，按 canonicalScope 维度注册并缓存 provider。
 type IDaaSCredentialProviderFactory struct {
-	mu             sync.RWMutex
-	initialized    bool
-	initialization *initializationCall
-	creating       map[string]*providerCreation
-	oidcSource     provider.OidcTokenProvider
-	pkcs7Source    provider.Pkcs7AttestedDocumentProvider
-	sourceTimeout  time.Duration
-	humanSource    *authentication.HumanFederatedOidcTokenProvider
-	config         *config.IDaaSClientConfig
-	httpClient     http.HttpClient
+	mu                  sync.RWMutex
+	initialized         bool
+	initialization      *initializationCall
+	creating            map[string]*providerCreation
+	oidcSource          provider.OidcTokenProvider
+	pkcs7Source         provider.Pkcs7AttestedDocumentProvider
+	sourceTimeout       time.Duration
+	humanSource         *authentication.HumanFederatedOidcTokenProvider
+	config              *config.IDaaSClientConfig
+	resolvedProxyConfig *config.ProxyConfiguration
+	httpClient          http.HttpClient
 	// httpClientOverride 允许外部注入自定义 HTTP client。
 	// Initialize 时若已设置则跳过内部创建，直接使用注入的实例。
 	httpClientOverride http.HttpClient
@@ -175,7 +176,12 @@ func (f *IDaaSCredentialProviderFactory) WithTracePropagator(p http.TracePropaga
 //
 // 幂等:已初始化时直接返回 nil,不重建任何东西。
 // 显式重置走 Reset()(与 Python reset() 对齐)。
-func (f *IDaaSCredentialProviderFactory) Initialize(cfg *config.IDaaSClientConfig) (retErr error) {
+func (f *IDaaSCredentialProviderFactory) Initialize(cfg *config.IDaaSClientConfig) error {
+	return f.InitializeWithProxy(cfg, nil)
+}
+
+// InitializeWithProxy 初始化凭据工厂并固定本次初始化使用的代理设置。
+func (f *IDaaSCredentialProviderFactory) InitializeWithProxy(cfg *config.IDaaSClientConfig, proxy *config.ProxyConfiguration) (retErr error) {
 	if cfg == nil {
 		return errors.NewConfigError(constants.ClientConfigurationNotFound, "client configuration is nil", nil)
 	}
@@ -226,26 +232,23 @@ func (f *IDaaSCredentialProviderFactory) Initialize(cfg *config.IDaaSClientConfi
 	logInitializationWarnings(cfg, loggerOverride)
 
 	var httpClient http.HttpClient
+	var resolvedProxyConfig *config.ProxyConfiguration
 	// 若外部已注入 HTTP client，优先使用注入的实例（使用 RLock 内快照的值）。
 	switch {
 	case httpClientOverride != nil:
 		// 外部注入的 client 自行负责 trace 透传(见 WithTracePropagator 文档)。
 		httpClient = httpClientOverride
-	case cfg.HttpConfiguration != nil:
-		dhc := http.NewDefaultHttpClientWithOptions(
-			cfg.HttpConfiguration.ConnectTimeout,
-			cfg.HttpConfiguration.ReadTimeout,
-			cfg.HttpConfiguration.UnsafeIgnoreSSLCert,
-		)
-		if tracePropagator != nil {
-			dhc.WithTracePropagator(tracePropagator)
-		}
-		httpClient = dhc
+		resolvedProxyConfig = http.ProxyConfigSnapshot(httpClientOverride)
+		// 自定义客户端未公开快照时，工厂无法推断其实际路由。
 	default:
-		dhc := http.NewDefaultHttpClient(0, 0)
+		dhc, proxyErr := http.NewDefaultHttpClientWithProxy(cfg.HttpConfiguration, proxy)
+		if proxyErr != nil {
+			return proxyErr
+		}
 		if tracePropagator != nil {
 			dhc.WithTracePropagator(tracePropagator)
 		}
+		resolvedProxyConfig = dhc.ResolvedProxyConfig()
 		httpClient = dhc
 	}
 
@@ -295,6 +298,8 @@ func (f *IDaaSCredentialProviderFactory) Initialize(cfg *config.IDaaSClientConfi
 		f.mu.Unlock()
 		return errors.NewConfigError(constants.ConcurrentOperationFailed, "factory reset during initialization", nil)
 	}
+	// 预热成功后再一次性发布就绪状态和对应的代理快照。
+	f.resolvedProxyConfig = resolvedProxyConfig
 	f.initialized = true
 	f.mu.Unlock()
 
@@ -339,6 +344,7 @@ func (f *IDaaSCredentialProviderFactory) Reset() {
 	if !implementation.HasLegacyPluginInvocations() {
 		f.config = nil
 	}
+	f.resolvedProxyConfig = nil
 	f.httpClient = nil
 	f.httpClientOverride = nil
 	f.providers = make(map[string]provider.IDaaSCredentialProvider)
@@ -734,4 +740,14 @@ func (f *IDaaSCredentialProviderFactory) GetHttpConfig() *config.HttpConfigurati
 		return nil
 	}
 	return f.config.Clone().HttpConfiguration
+}
+
+// GetProxyConfig 返回初始化时实际代理配置的副本；工厂未初始化或客户端未公开快照时返回 nil。
+func (f *IDaaSCredentialProviderFactory) GetProxyConfig() *config.ProxyConfiguration {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if !f.initialized {
+		return nil
+	}
+	return f.resolvedProxyConfig.Clone()
 }

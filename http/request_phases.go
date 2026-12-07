@@ -10,14 +10,16 @@ import (
 
 // Request-local timers work for multiplexed HTTP/2 without connection deadlines.
 type requestPhases struct {
-	mu       sync.Mutex
-	timer    *time.Timer
-	cancel   context.CancelFunc
-	connect  time.Duration
-	phase    int
-	epoch    uint64
-	closed   bool
-	timedOut string
+	mu        sync.Mutex
+	timer     *time.Timer
+	cancel    context.CancelFunc
+	connect   time.Duration
+	phase     int
+	epoch     uint64
+	closed    bool
+	timedOut  string
+	tlsStarts int
+	gotConn   bool
 }
 
 func newRequestPhases(cancel context.CancelFunc, connect, read time.Duration) *requestPhases {
@@ -34,7 +36,29 @@ func (p *requestPhases) beginConnect() {
 	// Each connection attempt gets its own budget, including a retry before
 	// WroteRequest. The outer request deadline still bounds all attempts.
 	p.phase = 0
+	p.tlsStarts = 0
+	p.gotConn = false
 	p.arm(p.connect)
+}
+func (p *requestPhases) markTLSStart() {
+	p.mu.Lock()
+	p.tlsStarts++
+	p.mu.Unlock()
+}
+func (p *requestPhases) markGotConn() {
+	p.mu.Lock()
+	p.gotConn = true
+	p.mu.Unlock()
+}
+func (p *requestPhases) tlsHandshakesStarted() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.tlsStarts
+}
+func (p *requestPhases) hasGotConn() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.gotConn
 }
 func (p *requestPhases) advance(phase int, duration time.Duration) {
 	p.mu.Lock()

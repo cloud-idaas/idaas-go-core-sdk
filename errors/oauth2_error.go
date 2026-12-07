@@ -77,6 +77,15 @@ func (e *OAuth2Error) logCode() string {
 	}
 }
 
+// Sanitized 生成可安全透传的协议错误，只保留已知错误码、HTTP 状态和调用方提供的安全原因。
+func (e *OAuth2Error) Sanitized(cause error) *OAuth2Error {
+	status := e.HTTPStatus
+	if status < 100 || status > 599 {
+		status = 0
+	}
+	return NewOAuth2Error(status, e.logCode(), "", "", cause)
+}
+
 // ErrorCode 实现 IDaaSError 接口
 func (e *OAuth2Error) ErrorCode() string {
 	if e.OAuthCode != "" {

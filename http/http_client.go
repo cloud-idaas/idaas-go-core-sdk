@@ -3,6 +3,7 @@ package http
 import (
 	"context"
 
+	"github.com/cloud-idaas/idaas-go-core-sdk/config"
 	"github.com/cloud-idaas/idaas-go-core-sdk/domain"
 )
 
@@ -37,4 +38,14 @@ type HttpClient interface {
 // required to implement it; callers type-assert before invoking.
 type ResourceCloser interface {
 	CloseIdleConnections()
+}
+
+// ProxyConfigSnapshot 读取客户端支持的代理快照。自定义传输未提供快照时返回 nil。
+func ProxyConfigSnapshot(client HttpClient) *config.ProxyConfiguration {
+	if source, ok := client.(interface {
+		ResolvedProxyConfig() *config.ProxyConfiguration
+	}); ok {
+		return source.ResolvedProxyConfig().Clone()
+	}
+	return nil
 }

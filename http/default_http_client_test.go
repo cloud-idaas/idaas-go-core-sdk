@@ -776,6 +776,30 @@ func TestClassifyHttpError(t *testing.T) {
 			wantMessage: "connection timed out",
 		},
 		{
+			name:        "proxyconnect timeout via OpError",
+			err:         &net.OpError{Op: "proxyconnect", Net: "tcp", Err: &mockNetError{msg: "proxy i/o timeout", timeout: true}},
+			wantCode:    constants.ProxyConnectError,
+			wantMessage: "Proxy connection timed out",
+		},
+		{
+			name:        "proxyconnect non-timeout via OpError",
+			err:         &net.OpError{Op: "proxyconnect", Net: "tcp", Err: syscall.ECONNREFUSED},
+			wantCode:    constants.ProxyError,
+			wantMessage: "Proxy connection or tunnel negotiation failed",
+		},
+		{
+			name:        "connection refused via dial OpError",
+			err:         &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+			wantCode:    constants.ConnectionRefused,
+			wantMessage: "connection refused",
+		},
+		{
+			name:        "other dial failure via OpError",
+			err:         &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ENETUNREACH},
+			wantCode:    constants.ConnectError,
+			wantMessage: "connection failed",
+		},
+		{
 			name:        "timeout via generic net.Error",
 			err:         timeoutNetErr,
 			wantCode:    constants.ConnectTimeOut,
@@ -946,10 +970,8 @@ func TestExecute_ConnectionRefused(t *testing.T) {
 	if !ok {
 		t.Fatalf("error type = %T, want *errors.HttpError", err)
 	}
-	// Connection refused could be classified as ClientError (fallback) or a specific code.
-	// The exact classification depends on the OS; we just verify it's an HttpError.
-	if httpErr.Code == "" {
-		t.Error("error code should not be empty")
+	if !errors.HasCode(err, constants.ConnectionRefused) {
+		t.Fatalf("expected ConnectionRefused, got %s (%v)", httpErr.Code, err)
 	}
 }
 

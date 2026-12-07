@@ -33,6 +33,7 @@ type CachedResultSupplier[T any] struct {
 	asyncRefreshTimeout time.Duration    // 刷新 worker 整体预算；Core 按凭证源与串行 HTTP 请求的完整预算配置
 	staleRetryBackoff   time.Duration    // 刷新失败后的退避窗口；Token 策略按 failureMode 决定报错或返回未过期值
 	lastRefreshFailure  time.Time        // 最近一次刷新失败的时刻；成功后清零
+	lastRefreshErr      error            // 最近一次刷新失败的原因；成功后清零
 	consecutiveFailures int              // 连续刷新失败次数；用于降级事件判定，成功后清零
 	degraded            bool             // Token 缓存已实际回退到仍有效的凭据
 	rejectedRefresh     error            // An authoritative denial invalidated the cached token.
@@ -281,11 +282,20 @@ func (s *CachedResultSupplier[T]) Get() (*RefreshResult[T], error) {
 // 同步刷新与后台预取均从 WithBaseContext 设置的生命周期上下文派生超时；
 // 未设置时使用 context.Background()。
 func (s *CachedResultSupplier[T]) GetWithContext(ctx context.Context) (*RefreshResult[T], error) {
+	return s.getWithContext(ctx, false)
+}
+
+// GetWithContextAndCause 保留过期刷新失败的诊断链；GetWithContext 继续返回原有哨兵。
+func (s *CachedResultSupplier[T]) GetWithContextAndCause(ctx context.Context) (*RefreshResult[T], error) {
+	return s.getWithContext(ctx, true)
+}
+
+func (s *CachedResultSupplier[T]) getWithContext(ctx context.Context, includeCause bool) (*RefreshResult[T], error) {
 	s.mu.RLock()
 	tokenPolicy := s.tokenPolicy
 	s.mu.RUnlock()
 	if tokenPolicy {
-		return s.getToken(ctx)
+		return s.getToken(ctx, includeCause)
 	}
 	// 读路径只读 s.cachedResult，不写，用 RLock 避免热路径读串行化。
 	s.mu.RLock()
@@ -308,6 +318,11 @@ func (s *CachedResultSupplier[T]) GetWithContext(ctx context.Context) (*RefreshR
 			// commitRefresh 不区分 staleBehavior 设 lastRefreshFailure,
 			// 故 BLOCK 首次 doRefresh 失败即进退避,后续 BLOCK 调用立即命中本分支。
 			if s.inStaleBackoff(now) {
+				if includeCause {
+					if cause := s.lastRefreshError(); cause != nil {
+						return nil, errors.NewCacheError(ErrRefreshInBackoff.Code, ErrRefreshInBackoff.Message, cause)
+					}
+				}
 				return nil, ErrRefreshInBackoff
 			}
 			return s.doRefresh(ctx)
@@ -317,18 +332,18 @@ func (s *CachedResultSupplier[T]) GetWithContext(ctx context.Context) (*RefreshR
 			if !s.inStaleBackoff(now) {
 				s.triggerAsyncRefresh()
 			}
-			return cached, ErrStaleCredentialReturned
+			return cached, staleCredentialReturnedError(s.lastRefreshError(), includeCause)
 		case enums.StaleValueBehaviorRefresh:
 			if s.inStaleBackoff(now) {
-				return cached, ErrStaleCredentialReturned
+				return cached, staleCredentialReturnedError(s.lastRefreshError(), includeCause)
 			}
 			newResult, err := s.doRefresh(ctx)
 			if err == nil && newResult != nil {
 				return newResult, nil
 			}
-			// 刷新失败：返回旧值，带错误信号
+			// 刷新失败：返回旧值，带错误信号及最近一次刷新失败原因
 			logStaleFallback(err, "expired")
-			return cached, ErrStaleCredentialReturned
+			return cached, staleCredentialReturnedError(err, includeCause)
 		default:
 			// 未知 staleValueBehavior 不应 fall-through 后把过期凭证当成功返回。
 			return nil, ErrInvalidStaleValueBehavior
@@ -383,6 +398,24 @@ func (s *CachedResultSupplier[T]) inStaleBackoff(now time.Time) bool {
 	last := s.lastRefreshFailure
 	s.mu.RUnlock()
 	return !last.IsZero() && now.Sub(last) < s.staleRetryBackoff
+}
+
+func (s *CachedResultSupplier[T]) lastRefreshError() error {
+	s.mu.RLock()
+	err := s.lastRefreshErr
+	s.mu.RUnlock()
+	return err
+}
+
+func staleCredentialReturnedError(cause error, includeCause bool) error {
+	if !includeCause || cause == nil {
+		return ErrStaleCredentialReturned
+	}
+	return errors.NewCacheError(
+		ErrStaleCredentialReturned.Code,
+		ErrStaleCredentialReturned.Message,
+		cause,
+	)
 }
 
 // logStaleFallback 同步刷新失败、降级返回旧值时记录一次 WARN。
@@ -727,6 +760,7 @@ func (s *CachedResultSupplier[T]) commitRefresh(
 				s.cachedResult = result
 				s.rejectedRefresh = nil
 				s.lastRefreshFailure = time.Time{}
+				s.lastRefreshErr = nil
 				wasDegraded := s.consecutiveFailures > 0
 				if s.tokenPolicy {
 					wasDegraded = s.degraded
@@ -744,6 +778,7 @@ func (s *CachedResultSupplier[T]) commitRefresh(
 					s.rejectedRefresh = err
 				}
 				s.lastRefreshFailure = s.nowLocked()
+				s.lastRefreshErr = err
 				wasDegraded := s.consecutiveFailures > 0
 				s.consecutiveFailures++
 				cf := s.consecutiveFailures
@@ -790,6 +825,7 @@ func (s *CachedResultSupplier[T]) Invalidate() {
 	s.ongoingRefresh = nil
 	s.generation++
 	s.lastRefreshFailure = time.Time{}
+	s.lastRefreshErr = nil
 	s.consecutiveFailures = 0
 	s.degraded = false
 	s.mu.Unlock()
@@ -858,7 +894,7 @@ func (s *CachedResultSupplier[T]) WithTokenPolicy(mode enums.FailureMode) *Cache
 	return s
 }
 
-func (s *CachedResultSupplier[T]) tokenDelivery(result *RefreshResult[T], err error, fallback bool) (*RefreshResult[T], error) {
+func (s *CachedResultSupplier[T]) tokenDelivery(result *RefreshResult[T], err error, fallback, includeCause bool) (*RefreshResult[T], error) {
 	var event *RefreshEvent
 	s.mu.Lock()
 	defer func() {
@@ -869,6 +905,9 @@ func (s *CachedResultSupplier[T]) tokenDelivery(result *RefreshResult[T], err er
 	}()
 	if s.baseCtx != nil && s.baseCtx.Err() != nil {
 		return nil, s.baseCtx.Err()
+	}
+	if err == ErrRefreshInBackoff && includeCause && s.lastRefreshErr != nil {
+		return nil, errors.NewCacheError(ErrRefreshInBackoff.Code, ErrRefreshInBackoff.Message, s.lastRefreshErr)
 	}
 	if err != nil {
 		return nil, err
@@ -887,7 +926,7 @@ func (s *CachedResultSupplier[T]) tokenDelivery(result *RefreshResult[T], err er
 		result, fallback = s.cachedResult, false
 	}
 	if !s.nowLocked().Before(result.ExpiresAt) {
-		return nil, ErrStaleCredentialReturned
+		return nil, staleCredentialReturnedError(s.lastRefreshErr, includeCause)
 	}
 	// A failed prefetch does not itself imply fallback: a subsequent successful
 	// delivery of the old token does. A waiter timeout can precede worker failure.
@@ -902,7 +941,7 @@ func (s *CachedResultSupplier[T]) tokenDelivery(result *RefreshResult[T], err er
 	return result, nil
 }
 
-func (s *CachedResultSupplier[T]) getToken(ctx context.Context) (*RefreshResult[T], error) {
+func (s *CachedResultSupplier[T]) getToken(ctx context.Context, includeCause bool) (*RefreshResult[T], error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -918,7 +957,7 @@ func (s *CachedResultSupplier[T]) getToken(ctx context.Context) (*RefreshResult[
 	now := s.now()
 	if cached == nil {
 		result, err := s.doRefresh(ctx)
-		return s.tokenDelivery(result, err, false)
+		return s.tokenDelivery(result, err, false, includeCause)
 	}
 	if !now.Before(cached.StaleTime) {
 		var result *RefreshResult[T]
@@ -929,14 +968,14 @@ func (s *CachedResultSupplier[T]) getToken(ctx context.Context) (*RefreshResult[
 			result, err = s.doRefresh(ctx)
 		}
 		if err != nil && mode == enums.FailureModeLenient && ctx.Err() == nil && s.now().Before(cached.ExpiresAt) {
-			return s.tokenDelivery(cached, nil, true)
+			return s.tokenDelivery(cached, nil, true, includeCause)
 		}
-		return s.tokenDelivery(result, err, false)
+		return s.tokenDelivery(result, err, false, includeCause)
 	}
 	if !now.Before(cached.PrefetchTime) && !s.inStaleBackoff(now) {
 		s.triggerAsyncRefresh()
 	}
-	return s.tokenDelivery(cached, nil, false)
+	return s.tokenDelivery(cached, nil, false, includeCause)
 }
 
 var ErrRefreshWaitTimeout = errors.NewCacheError(constants.ConcurrentOperationFailed, "timed out waiting for shared credential refresh", nil)

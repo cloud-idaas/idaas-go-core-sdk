@@ -197,3 +197,10 @@ The official plugin preserves its upstream SDK User-Agent and `ALIBABA_CLOUD_USE
 Publish Core first, then matching plugins and downstream SDKs.
 Resolve dependencies and checksums from the published module and run `go mod verify` with `GOWORK=off`
 before downstream release. See [release instructions](../RELEASE.md).
+
+### Go v0.1.1-beta.0 调用方迁移
+
+- `config.HttpConfiguration` 保留原有八个字段及其顺序，既有位置字面量可继续编译。程序化设置代理时将独立的 `config.ProxyConfiguration` 传给 `factory.InitWithConfigAndProxy`。
+- 通用缓存的 `Get` 和 `GetWithContext` 在过期回退时返回原哨兵，直接比较指针仍有效。需要诊断链的调用方可使用 `GetWithContextAndCause`，通过 `errors.Is` 匹配哨兵和刷新原因。
+- 依赖旧通用连接错误码进行重试或告警的调用方，需要覆盖 `ConnectionRefused`、`ConnectError`、`ProxyError` 和 `ProxyConnectError`。带错误返回值的默认客户端构造器会对非法代理配置返回 `InvalidProxyConfiguration`。
+- JSON 中显式设置 `useHttpsProxy:false` 会回退到环境开关，即使同时指定了 `useEnvProxy:false`。要求程序化直连时，请显式设置 `UseHttpsProxy` 为 false。启用文件代理时应同时填写 URL；保留空 URL 会直连。启用自定义 HTTP 客户端时，其自身决定实际路由；需要 Token 与 PAM 请求遵循相同策略的调用方应为两端配置对应的传输。便捷工厂继承 Core 超时，PAM 默认校验证书，跳过校验须在适配器中显式启用。

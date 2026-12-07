@@ -88,12 +88,7 @@ func (c *IDaaSClientConfig) Clone() *IDaaSClientConfig {
 		result.AuthnConfiguration = &a
 	}
 	if c.HttpConfiguration != nil {
-		h := *c.HttpConfiguration
-		result.HttpConfiguration = &h
-		if h.UserAgentHostnameEnabled != nil {
-			enabled := *h.UserAgentHostnameEnabled
-			h.UserAgentHostnameEnabled = &enabled
-		}
+		result.HttpConfiguration = c.HttpConfiguration.Clone()
 	}
 	return &result
 }

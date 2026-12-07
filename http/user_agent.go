@@ -185,6 +185,11 @@ func (c *userAgentClient) Post(rawURL string, headers map[string]string, body in
 	return c.Execute(&domain.HttpRequest{Method: enums.HttpMethodPost, URL: rawURL, Headers: headers, Body: body, ContentType: enums.ContentTypeJson})
 }
 
+// ResolvedProxyConfig 返回底层客户端的代理快照；嵌套的 User-Agent 装饰器逐层透传。
+func (c *userAgentClient) ResolvedProxyConfig() *config.ProxyConfiguration {
+	return ProxyConfigSnapshot(c.delegate)
+}
+
 func (c *userAgentClient) RequireVerifiedTLS() error {
 	if client, ok := c.delegate.(interface{ RequireVerifiedTLS() error }); ok {
 		return client.RequireVerifiedTLS()

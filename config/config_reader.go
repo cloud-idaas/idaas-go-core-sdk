@@ -21,16 +21,29 @@ func NewConfigReader() *ConfigReader {
 
 // LoadFromFile 从 JSON 文件加载配置
 func (r *ConfigReader) LoadFromFile(filePath string) (*IDaaSClientConfig, error) {
+	return legacyClientConfig(r.LoadFromFileWithProxy(filePath))
+}
+
+// 旧读取接口只返回旧配置结构。提示使用文件代理的调用方选择可携带代理的入口。
+func legacyClientConfig(cfg *IDaaSClientConfig, proxy *ProxyConfiguration, err error) (*IDaaSClientConfig, error) {
+	if err == nil && proxy != nil && (proxy.UseHttpsProxy != nil || proxy.UseEnvProxy != nil || proxy.HttpsProxy != nil) {
+		logger.Default().Warn(context.Background(), "file proxy settings require factory.Init or LoadFromFileWithProxy and InitWithConfigAndProxy", "event", "config.proxySettingsOmitted")
+	}
+	return cfg, err
+}
+
+// LoadFromFileWithProxy 同时返回同一份配置中的代理设置。
+func (r *ConfigReader) LoadFromFileWithProxy(filePath string) (*IDaaSClientConfig, *ProxyConfiguration, error) {
 	data, err := util.ReadFile(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, errors.NewConfigError(
+			return nil, nil, errors.NewConfigError(
 				constants.LoadConfigFileFailed,
 				"Config file not found: "+filePath,
 				err,
 			)
 		}
-		return nil, errors.NewConfigError(
+		return nil, nil, errors.NewConfigError(
 			constants.LoadConfigFileFailed,
 			"Failed to read config file "+filePath+": "+err.Error(),
 			err,
@@ -40,9 +53,9 @@ func (r *ConfigReader) LoadFromFile(filePath string) (*IDaaSClientConfig, error)
 	var config IDaaSClientConfig
 	if err := json.Unmarshal(data, &config); err != nil {
 		if errors.HasCode(err, humanClientIDEmpty) {
-			return nil, err
+			return nil, nil, err
 		}
-		return nil, errors.NewConfigError(
+		return nil, nil, errors.NewConfigError(
 			constants.LoadConfigFileFailed,
 			"Failed to parse config file "+filePath+" (invalid JSON): "+err.Error(),
 			err,
@@ -63,7 +76,13 @@ func (r *ConfigReader) LoadFromFile(filePath string) (*IDaaSClientConfig, error)
 		}
 	}
 
-	return &config, nil
+	var transport struct {
+		Proxy ProxyConfiguration `json:"httpConfiguration"`
+	}
+	if err := json.Unmarshal(data, &transport); err != nil {
+		return nil, nil, errors.NewConfigError(constants.LoadConfigFileFailed, "invalid proxy configuration", err)
+	}
+	return &config, &transport.Proxy, nil
 }
 
 // LoadFromEnv 从环境变量加载配置
@@ -122,16 +141,21 @@ func (r *ConfigReader) LoadFromEnv() (*IDaaSClientConfig, error) {
 // 让 SDK 静默启动而用户不知配置来源，违反三级契约。现 LoadFromEnv 改为
 // 显式导出，仅在调用方主动使用时生效。三级来源全部失败 = 配置缺失，硬失败。
 func (r *ConfigReader) LoadWithPriority(explicitFilePath string) (*IDaaSClientConfig, error) {
+	return legacyClientConfig(r.LoadWithPriorityWithProxy(explicitFilePath))
+}
+
+// LoadWithPriorityWithProxy 同时返回同一份配置中的代理设置。
+func (r *ConfigReader) LoadWithPriorityWithProxy(explicitFilePath string) (*IDaaSClientConfig, *ProxyConfiguration, error) {
 	// 1. 显式文件路径：硬失败（用户既然显式传了，传错就直接报错，不要静默回退）
 	if explicitFilePath != "" {
-		return r.LoadFromFile(explicitFilePath)
+		return r.LoadFromFileWithProxy(explicitFilePath)
 	}
 
 	// 2. 环境变量 CLOUD_IDAAS_CONFIG_PATH 指向的文件
 	// 用户显式设置了环境变量等同于显式传路径 → 解析失败必须硬报错，
 	// 不要静默回退到下一优先级，避免"配错文件却以为用上了环境变量"。
 	if envConfigPath := os.Getenv(constants.EnvConfigPathKey); envConfigPath != "" {
-		return r.LoadFromFile(envConfigPath)
+		return r.LoadFromFileWithProxy(envConfigPath)
 	}
 
 	// 3. 默认配置文件 ~/.cloud_idaas/client-config.json
@@ -139,11 +163,11 @@ func (r *ConfigReader) LoadWithPriority(explicitFilePath string) (*IDaaSClientCo
 	// "Config file not found"，无从排查。
 	defaultPath := constants.DefaultConfigPath
 	if _, statErr := os.Stat(defaultPath); statErr == nil {
-		return r.LoadFromFile(defaultPath)
+		return r.LoadFromFileWithProxy(defaultPath)
 	}
 
 	// 不再回退到 LoadFromEnv。三级来源全部失败 = 配置缺失，硬失败。
-	return nil, errors.NewConfigError(
+	return nil, nil, errors.NewConfigError(
 		constants.LoadConfigFileFailed,
 		"Config file not found: "+defaultPath+
 			"; set CLOUD_IDAAS_CONFIG_PATH env var or provide an explicit path"+
@@ -194,6 +218,9 @@ var knownHttpConfigKeys = map[string]struct{}{
 	"readTimeout":         {},
 	"unsafeIgnoreSslCert": {},
 	"unsafeIgnoreSSLCert": {}, // 旧 tag, 保留兼容
+	"useEnvProxy":         {},
+	"useHttpsProxy":       {},
+	"httpsProxy":          {},
 }
 
 // warnUnknownConfigKeys 探测 JSON 配置中的未知键并打 WARN。

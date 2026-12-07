@@ -82,7 +82,7 @@ func (f *IDaaSCredentialProviderFactory) failInitialization(generation uint64) {
 	if cancel != nil {
 		cancel()
 	}
-	f.initialized, f.httpClient = false, nil
+	f.initialized, f.httpClient, f.resolvedProxyConfig = false, nil, nil
 	if !implementation.HasLegacyPluginInvocations() {
 		f.config = nil
 	}
@@ -107,6 +107,11 @@ func (f *IDaaSCredentialProviderFactory) failInitialization(generation uint64) {
 // A nil client creates an owned HTTP client. Call Close when finished; injected
 // clients remain owned by the caller.
 func NewTokenExchangeProvider(cfg *config.IDaaSClientConfig, client http.HttpClient) (provider.ManagedTokenExchangeProvider, error) {
+	return NewTokenExchangeProviderWithProxy(cfg, client, nil)
+}
+
+// NewTokenExchangeProviderWithProxy 为独立换证客户端设置代理。
+func NewTokenExchangeProviderWithProxy(cfg *config.IDaaSClientConfig, client http.HttpClient, proxy *config.ProxyConfiguration) (provider.ManagedTokenExchangeProvider, error) {
 	if cfg == nil {
 		return nil, errors.NewConfigError(constants.ClientConfigurationNotFound, "client configuration is nil", nil)
 	}
@@ -118,7 +123,11 @@ func NewTokenExchangeProvider(cfg *config.IDaaSClientConfig, client http.HttpCli
 	}
 	owned := client == nil
 	if client == nil {
-		client = http.NewDefaultHttpClientWithOptions(cfg.HttpConfiguration.ConnectTimeout, cfg.HttpConfiguration.ReadTimeout, cfg.HttpConfiguration.UnsafeIgnoreSSLCert)
+		dhc, err := http.NewDefaultHttpClientWithProxy(cfg.HttpConfiguration, proxy)
+		if err != nil {
+			return nil, err
+		}
+		client = dhc
 	}
 	client, err := http.WithUserAgentConfiguration(client, cfg.HttpConfiguration)
 	if err != nil {

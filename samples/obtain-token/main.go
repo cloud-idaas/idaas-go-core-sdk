@@ -96,7 +96,7 @@ func main() {
 			fmt.Printf("\n========== [%d/%d] %s ==========\n", i+1, len(configs), label)
 		}
 
-		cfg, err := reader.LoadWithPriority(cfgPath)
+		cfg, proxy, err := reader.LoadWithPriorityWithProxy(cfgPath)
 		if err != nil {
 			msg := fmt.Sprintf("Failed to load configuration: %v", err)
 			log.Println(msg)
@@ -112,7 +112,7 @@ func main() {
 
 		// 使用公开 factory API：InitWithConfig 负责配置校验、HTTP 客户端创建和预热。
 		// factory 是单例，多配置批量模式下每次迭代必须 Reset 以重新初始化。
-		if err := factory.InitWithConfig(cfg); err != nil {
+		if err := factory.InitWithConfigAndProxy(cfg, proxy); err != nil {
 			msg := fmt.Sprintf("Failed to initialize factory: %v", err)
 			log.Println(msg)
 			factory.Reset()

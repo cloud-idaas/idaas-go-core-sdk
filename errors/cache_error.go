@@ -37,6 +37,21 @@ func (e *CacheError) Unwrap() error {
 	return e.Cause
 }
 
+// Is supports matching sentinel CacheErrors even when a returned instance wraps an underlying Cause.
+func (e *CacheError) Is(target error) bool {
+	if e == nil || target == nil {
+		return e == target
+	}
+	t, ok := target.(*CacheError)
+	if !ok || t == nil {
+		return false
+	}
+	if e == t {
+		return true
+	}
+	return t.Cause == nil && e.Code != "" && e.Code == t.Code && e.Message == t.Message
+}
+
 // NewCacheError 创建 CacheError
 func NewCacheError(code, message string, cause error) *CacheError {
 	return &CacheError{
