@@ -123,7 +123,7 @@ func TestEnvironmentProxy_OptInAndCasePrecedence(t *testing.T) {
 		{"https://pam.example.invalid/sts", "upper-proxy.invalid:3128"},
 		{"http://service.example.invalid/path", ""},
 	} {
-		req, err := stdhttp.NewRequest(stdhttp.MethodGet, tc.rawURL, nil)
+		req, err := stdhttp.NewRequest(stdhttp.MethodGet, tc.rawURL, stdhttp.NoBody)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -180,7 +180,7 @@ func TestEnvironmentProxy_IgnoredVarsAndLowercaseFallback(t *testing.T) {
 		t.Fatalf("unexpected error with lowercase env vars: %v", err)
 	}
 	defer lowerClient.CloseIdleConnections()
-	req, _ := stdhttp.NewRequest(stdhttp.MethodGet, "https://token.example.invalid/token", nil)
+	req, _ := stdhttp.NewRequest(stdhttp.MethodGet, "https://token.example.invalid/token", stdhttp.NoBody)
 	got, err := lowerClient.client.Transport.(*stdhttp.Transport).Proxy(req)
 	if err != nil || got == nil || got.Host != "lower-proxy.invalid:3130" {
 		t.Fatalf("expected lowercase fallback proxy, got=%v err=%v", got, err)
@@ -229,7 +229,7 @@ func TestEnvironmentProxy_InstanceMetadataRemainsDirect(t *testing.T) {
 			"169.254.0.23",
 			"169.254.10.10",
 		} {
-			req, err := stdhttp.NewRequest(stdhttp.MethodGet, scheme+"://"+host+"/latest/meta-data/", nil)
+			req, err := stdhttp.NewRequest(stdhttp.MethodGet, scheme+"://"+host+"/latest/meta-data/", stdhttp.NoBody)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -240,7 +240,7 @@ func TestEnvironmentProxy_InstanceMetadataRemainsDirect(t *testing.T) {
 		}
 	}
 
-	req, _ := stdhttp.NewRequest(stdhttp.MethodGet, "https://metadata.tencentyun.com.example.invalid/", nil)
+	req, _ := stdhttp.NewRequest(stdhttp.MethodGet, "https://metadata.tencentyun.com.example.invalid/", stdhttp.NoBody)
 	if got, err := proxyFn(req); err != nil || got == nil {
 		t.Fatalf("non-metadata suffix host should use proxy, got=%v err=%v", got, err)
 	}
@@ -564,7 +564,7 @@ func TestEnvironmentProxy_PrecedenceMatrixAndResolvedSnapshot(t *testing.T) {
 				if proxyFn == nil {
 					return ""
 				}
-				req, _ := stdhttp.NewRequest(stdhttp.MethodGet, rawURL, nil)
+				req, _ := stdhttp.NewRequest(stdhttp.MethodGet, rawURL, stdhttp.NoBody)
 				u, proxyErr := proxyFn(req)
 				if proxyErr != nil {
 					t.Fatalf("%s: unexpected proxy error: %v", rawURL, proxyErr)
@@ -681,7 +681,7 @@ func TestEnvironmentProxyBareAddressAndInvalidSwitchBypass(t *testing.T) {
 	defer legacy.CloseIdleConnections()
 	route := legacy.client.Transport.(*stdhttp.Transport).Proxy
 	for _, target := range []string{"http://service.invalid", "https://169.254.169.254", "https://[fd00:ec2::254]"} {
-		req, err := stdhttp.NewRequest("GET", target, nil)
+		req, err := stdhttp.NewRequest("GET", target, stdhttp.NoBody)
 		if err != nil {
 			t.Fatal(err)
 		}

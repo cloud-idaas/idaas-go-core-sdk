@@ -8,14 +8,6 @@ import (
 	"testing"
 )
 
-func boolPtr(v bool) *bool {
-	return &v
-}
-
-func strPtr(v string) *string {
-	return &v
-}
-
 func TestProxyConfiguration_ProxyFields_DefaultsAndJSON(t *testing.T) {
 	def := new(ProxyConfiguration)
 	if def.UseEnvProxy != nil || def.UseHttpsProxy != nil || def.HttpsProxy != nil {
@@ -117,7 +109,7 @@ func TestProxyConfiguration_ProxyFields_RejectInvalidTypesAndKnowKeys(t *testing
 
 func TestConfigReaderLoadsHTTPAndProxyFromSameFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "client.json")
-	if err := os.WriteFile(path, []byte(`{"httpConfiguration":{"readTimeout":321,"useHttpsProxy":true,"httpsProxy":"http://proxy.invalid:3128"}}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"httpConfiguration":{"readTimeout":321,"useHttpsProxy":true,"httpsProxy":"http://proxy.invalid:3128"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, proxy, err := NewConfigReader().LoadWithPriorityWithProxy(path)
