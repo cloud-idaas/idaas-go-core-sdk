@@ -75,14 +75,16 @@ func (f *IDaaSCredentialProviderFactory) failInitialization(generation uint64) {
 		f.mu.Unlock()
 		return
 	}
-	cancel, client, providers := f.baseCancel, f.httpClient, f.providers
+	cancel, providers := f.baseCancel, f.providers
+	ownedHTTPClient, pluginHTTPClient := f.ownedHTTPClient, f.pluginHTTPClient
 	humanSource := f.humanSource
 	f.humanSource = nil
-	owned := f.httpClientOverride == nil
 	if cancel != nil {
 		cancel()
 	}
 	f.initialized, f.httpClient, f.resolvedProxyConfig = false, nil, nil
+	f.ownedHTTPClient, f.pluginHTTPClient = nil, nil
+	f.pluginHTTPError = nil
 	if !implementation.HasLegacyPluginInvocations() {
 		f.config = nil
 	}
@@ -95,10 +97,15 @@ func (f *IDaaSCredentialProviderFactory) failInitialization(generation uint64) {
 	for _, p := range providers {
 		closeProviderIfCloser(p)
 	}
-	if owned {
-		if closer, ok := client.(http.ResourceCloser); ok {
-			closer.CloseIdleConnections()
-		}
+	closeFactoryHTTPClients(ownedHTTPClient, pluginHTTPClient)
+}
+
+func closeFactoryHTTPClients(owned http.ResourceCloser, pluginClient *http.DefaultHttpClient) {
+	if owned != nil {
+		owned.CloseIdleConnections()
+	}
+	if pluginClient != nil && pluginClient != owned {
+		pluginClient.CloseIdleConnections()
 	}
 }
 

@@ -98,7 +98,9 @@ func (h *ProxyConfiguration) UnmarshalJSON(data []byte) error {
 	if h.HttpsProxy, err = parseOptionalTrimmedStringField(alias.HttpsProxy, "httpsProxy"); err != nil {
 		return err
 	}
-	h.allowProxyEnvFallback = h.UseHttpsProxy != nil || h.HttpsProxy != nil
+	// An explicit false selects direct connections for files and Go callers.
+	h.allowProxyEnvFallback = h.UseHttpsProxy != nil && *h.UseHttpsProxy ||
+		h.UseHttpsProxy == nil && h.HttpsProxy != nil
 
 	return nil
 }

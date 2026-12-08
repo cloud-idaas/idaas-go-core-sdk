@@ -15,6 +15,7 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/credential"
 	"github.com/cloud-idaas/idaas-go-core-sdk/domain"
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
+	sdkhttp "github.com/cloud-idaas/idaas-go-core-sdk/http"
 	"github.com/cloud-idaas/idaas-go-core-sdk/internal/implementation"
 	"github.com/cloud-idaas/idaas-go-core-sdk/oauth2"
 	"github.com/cloud-idaas/idaas-go-core-sdk/plugin"
@@ -50,6 +51,69 @@ func TestCustomClientWithoutProxySnapshotIgnoresProxyEnvironment(t *testing.T) {
 	}
 	if f.GetProxyConfig() != nil {
 		t.Fatal("自定义客户端未提供快照时不应推断代理配置")
+	}
+}
+
+type transportRecordingPlugin struct {
+	transports []sdkhttp.HttpClient
+	fail       bool
+}
+
+func (*transportRecordingPlugin) GetName() string { return "transport-recording-plugin" }
+func (*transportRecordingPlugin) GetIDaaSCredential(string) (*credential.IDaaSTokenResponse, error) {
+	return nil, errors.New("expected the existing configuration callback")
+}
+func (p *transportRecordingPlugin) GetIDaaSCredentialWithConfig(ctx context.Context, _ string, _ *config.IDaaSClientConfig) (*credential.IDaaSTokenResponse, error) {
+	child, cancel := context.WithCancel(ctx)
+	defer cancel()
+	transport, err := GetInstance().GetPluginHTTPClient(child)
+	if err != nil {
+		return nil, err
+	}
+	p.transports = append(p.transports, transport)
+	if p.fail {
+		return nil, errors.New("warmup failed")
+	}
+	return &credential.IDaaSTokenResponse{AccessToken: "fixture", TokenType: "Bearer", ExpiresIn: 3600}, nil
+}
+
+func TestPluginTransportOwnershipAcrossWarmupFailureAndReset(t *testing.T) {
+	t.Setenv("IDAAS_USE_HTTPS_PROXY", "invalid")
+	injected := &parityHTTP{}
+	f := newParityFactory(t, injected)
+	p := &transportRecordingPlugin{fail: true}
+	if err := plugin.GetInstance().Register(p); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = plugin.GetInstance().Unregister(p.GetName()) })
+	cfg := validTestConfig()
+	cfg.AuthnConfiguration.AuthnMethod = enums.TokenAuthnMethodPlugin
+	cfg.AuthnConfiguration.PluginName = p.GetName()
+	if err := f.Initialize(cfg); err == nil {
+		t.Fatal("expected warmup failure")
+	}
+	if f.pluginHTTPClient != nil || atomic.LoadInt32(&injected.closed) != 0 {
+		t.Fatal("warmup failure retained plugin resources or closed the borrowed Core client")
+	}
+	p.fail = false
+	if err := f.Initialize(cfg); err != nil {
+		t.Fatal(err)
+	}
+	credentials, err := f.GetIDaaSCredentialProviderByScope("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	credentials.(interface{ Invalidate() }).Invalidate()
+	if _, err := credentials.GetCredential(); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.transports) != 3 || p.transports[0] == p.transports[1] ||
+		p.transports[1] != p.transports[2] || p.transports[1] == injected {
+		t.Fatal("the verified plugin transport did not follow the factory lifecycle")
+	}
+	f.Reset()
+	if f.pluginHTTPClient != nil || atomic.LoadInt32(&injected.closed) != 0 {
+		t.Fatal("Reset retained plugin resources or closed the borrowed Core client")
 	}
 }
 
@@ -593,6 +657,10 @@ func TestResetCancelsOldProviderBeforeExternalCleanup(t *testing.T) {
 	if e := f.Initialize(cfg); e != nil {
 		t.Fatal(e)
 	}
+	// Simulate an owned transport whose cleanup overlaps the next generation.
+	f.mu.Lock()
+	f.ownedHTTPClient = client
+	f.mu.Unlock()
 	old, e := f.GetIDaaSCredentialProviderByScope("")
 	if e != nil {
 		t.Fatal(e)

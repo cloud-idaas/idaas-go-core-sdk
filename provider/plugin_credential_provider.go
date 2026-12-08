@@ -37,6 +37,10 @@ type PluginCredentialProviderWithContext interface {
 // Core supplies an independent configuration snapshot for each invocation and
 // selects this interface before PluginCredentialProviderWithContext. Plugins
 // must honor ctx and support concurrent calls for independent scopes.
+//
+// The context may carry a borrowed HTTP client. Plugins can retrieve it with
+// factory.GetInstance().GetPluginHTTPClient(ctx), including from a derived
+// context. An error means the transport could not be prepared.
 type PluginCredentialProviderWithConfig interface {
 	// GetIDaaSCredentialWithConfig follows the same token response contract as
 	// GetIDaaSCredential. Changing cfg does not change Core's configuration.

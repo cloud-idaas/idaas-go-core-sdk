@@ -155,7 +155,7 @@ With `useHttpsProxy: true`, the file address takes precedence over the environme
 
 **Set a proxy through the environment**
 
-Omit both proxy fields from the file or set `useHttpsProxy` to `false`. Set these variables before starting the application:
+Omit both proxy fields from the file to use environment proxy settings. An explicit `useHttpsProxy: false` selects a direct connection. Set these variables before starting the application:
 
 ```sh
 export IDAAS_USE_HTTPS_PROXY=true
@@ -224,6 +224,10 @@ The default prompt displays the verification URI and user code on interactive st
 To authorize with redirected stdout, configure `factory.GetInstance().WithUserCodeHandler(...)` before initialization.
 Upgrading from an unbound HUMAN disk cache requires one fresh authorization.
 
+### Human federation for local development
+
+Use `HUMAN + OIDC + COMPUTER` for device authorization followed by target application authentication. Keep the human client and scope separate from the target application. See [configuration, cache migration and setup](docs/human-federation.md).
+
 ### Plugin Configuration Example
 
 Install and register the plugin before initialization; for the official Alibaba Cloud plugin:
@@ -236,6 +240,9 @@ Set `authnMethod=PLUGIN` and `pluginName=alibabacloudPluginCredentialProvider`.
 That plugin also needs the top-level `openApiEndpoint` and uses its credential chain.
 Generic plugins need no OpenAPI endpoint. Match the plugin release to the Core return contract;
 see [plugin migration](docs/core-parity-migration.md#compatibility).
+
+For the matching plugin's default transport reuse, custom Core/plugin clients and ownership,
+see [plugin HTTP transport](docs/core-parity-migration.md#plugin-http-transport).
 
 ## Token Exchange
 
@@ -306,7 +313,3 @@ Report vulnerabilities privately through [GitHub Security Advisories](https://gi
 ## License
 
 [Apache License 2.0](LICENSE).
-
-## Human federation for local development
-
-Use `HUMAN + OIDC + COMPUTER` for device authorization followed by target application authentication. Keep the human client and scope separate from the target application. See [configuration, cache migration and setup](docs/human-federation.md).

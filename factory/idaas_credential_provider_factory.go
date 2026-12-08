@@ -31,6 +31,9 @@ type IDaaSCredentialProviderFactory struct {
 	config              *config.IDaaSClientConfig
 	resolvedProxyConfig *config.ProxyConfiguration
 	httpClient          http.HttpClient
+	ownedHTTPClient     http.ResourceCloser
+	pluginHTTPClient    *http.DefaultHttpClient
+	pluginHTTPError     error
 	// httpClientOverride 允许外部注入自定义 HTTP client。
 	// Initialize 时若已设置则跳过内部创建，直接使用注入的实例。
 	httpClientOverride http.HttpClient
@@ -233,6 +236,9 @@ func (f *IDaaSCredentialProviderFactory) InitializeWithProxy(cfg *config.IDaaSCl
 
 	var httpClient http.HttpClient
 	var resolvedProxyConfig *config.ProxyConfiguration
+	var ownedHTTPClient http.ResourceCloser
+	var pluginHTTPClient *http.DefaultHttpClient
+	var pluginHTTPError error
 	// 若外部已注入 HTTP client，优先使用注入的实例（使用 RLock 内快照的值）。
 	switch {
 	case httpClientOverride != nil:
@@ -250,8 +256,30 @@ func (f *IDaaSCredentialProviderFactory) InitializeWithProxy(cfg *config.IDaaSCl
 		}
 		resolvedProxyConfig = dhc.ResolvedProxyConfig()
 		httpClient = dhc
+		ownedHTTPClient = dhc
+		if cfg.AuthnConfiguration.AuthnMethod == enums.TokenAuthnMethodPlugin {
+			pluginHTTPClient = dhc
+		}
 	}
 
+	if cfg.AuthnConfiguration.AuthnMethod == enums.TokenAuthnMethodPlugin && httpClientOverride != nil {
+		// A Core override controls Core requests. Only its routing snapshot is
+		// inherited by the plugin, which requires its own verified transport.
+		pluginProxy := resolvedProxyConfig
+		if pluginProxy == nil {
+			direct := false
+			pluginProxy = &config.ProxyConfiguration{UseHttpsProxy: &direct}
+		}
+		// Only plugins borrowing this transport need its preparation result.
+		pluginHTTPClient, pluginHTTPError = http.NewDefaultHttpClientWithProxy(cfg.HttpConfiguration, pluginProxy)
+	}
+
+	published := false
+	defer func() {
+		if !published {
+			closeFactoryHTTPClients(ownedHTTPClient, pluginHTTPClient)
+		}
+	}()
 	var uaErr error
 	httpClient, uaErr = http.WithUserAgentConfiguration(httpClient, cfg.HttpConfiguration)
 	if uaErr != nil {
@@ -261,21 +289,18 @@ func (f *IDaaSCredentialProviderFactory) InitializeWithProxy(cfg *config.IDaaSCl
 	gateCtx, gateCancel := context.WithTimeout(context.Background(), implementation.CredentialTimeout(cfg, oidcSource != nil || pkcs7Source != nil, sourceTimeout))
 	defer gateCancel()
 	if err := implementation.AcquirePluginConfiguration(gateCtx); err != nil {
-		if closer, ok := httpClient.(http.ResourceCloser); ok && httpClientOverride == nil {
-			closer.CloseIdleConnections()
-		}
 		return errors.NewConfigError(constants.LegacyPluginCallInProgress, "a previous legacy plugin invocation is still running; retry after it returns", err)
 	}
 	f.mu.Lock()
 	if f.initGeneration != startGeneration || f.initialization != call {
 		f.mu.Unlock()
 		implementation.ReleasePluginConfiguration()
-		if closer, ok := httpClient.(http.ResourceCloser); ok && httpClientOverride == nil {
-			closer.CloseIdleConnections()
-		}
 		return errors.NewConfigError(constants.ConcurrentOperationFailed, "factory reset during initialization", nil)
 	}
 	f.config, f.httpClient = cfg, httpClient
+	f.ownedHTTPClient, f.pluginHTTPClient = ownedHTTPClient, pluginHTTPClient
+	f.pluginHTTPError = pluginHTTPError
+	published = true
 	f.providers = make(map[string]provider.IDaaSCredentialProvider)
 	f.exchangeProviders = make(map[string]provider.IDaaSTokenExchangeCredentialProvider)
 	f.creating = make(map[string]*providerCreation)
@@ -314,7 +339,7 @@ func (f *IDaaSCredentialProviderFactory) Reset() {
 	f.mu.Lock()
 	// 快照待清理的资源,锁内只做纯内存的清空,Close 在锁外执行:
 	// 注入的 PrefetchStrategy.Close 可能 wg.Wait(阻塞),不应在 f.mu 持有期间进行。
-	httpClient := f.httpClient
+	ownedHTTPClient, pluginHTTPClient := f.ownedHTTPClient, f.pluginHTTPClient
 	providers := f.providers
 	exchangeProviders := f.exchangeProviders
 	humanSource := f.humanSource
@@ -346,6 +371,8 @@ func (f *IDaaSCredentialProviderFactory) Reset() {
 	}
 	f.resolvedProxyConfig = nil
 	f.httpClient = nil
+	f.ownedHTTPClient, f.pluginHTTPClient = nil, nil
+	f.pluginHTTPError = nil
 	f.httpClientOverride = nil
 	f.providers = make(map[string]provider.IDaaSCredentialProvider)
 	f.exchangeProviders = make(map[string]provider.IDaaSTokenExchangeCredentialProvider)
@@ -360,13 +387,6 @@ func (f *IDaaSCredentialProviderFactory) Reset() {
 	if humanSource != nil {
 		closeProviderIfCloser(humanSource)
 	}
-	// 清理 HTTP transport 空闲连接。
-	if httpClient != nil {
-		if closer, ok := httpClient.(http.ResourceCloser); ok {
-			closer.CloseIdleConnections()
-		}
-	}
-
 	// 释放 provider 持有的后台资源(注入的 PrefetchStrategy / supplier goroutine)。
 	// 注入 NonBlockingPrefetchStrategy 的 provider 若不 Close,Reset 后其 ticker/goroutine 仍泄漏。
 	// 实现了 io.Closer 的 provider(机器凭证经 AbstractRefreshedCredentialProvider、
@@ -377,6 +397,7 @@ func (f *IDaaSCredentialProviderFactory) Reset() {
 	for _, p := range exchangeProviders {
 		closeProviderIfCloser(p)
 	}
+	closeFactoryHTTPClients(ownedHTTPClient, pluginHTTPClient)
 }
 
 // closeProviderIfCloser 在 v 实现了 Close() error 时调用其 Close,忽略返回值。
@@ -495,6 +516,7 @@ func (f *IDaaSCredentialProviderFactory) acquireCredentialProvider(scope string,
 	call := &providerCreation{done: make(chan struct{})}
 	f.creating[key] = call
 	cfg, client, generation, handler := f.config, f.httpClient, f.initGeneration, f.userCodeHandler
+	pluginHTTPClient, pluginHTTPError := f.pluginHTTPClient, f.pluginHTTPError
 	oidcSource, pkcs7Source, sourceTimeout := f.oidcSource, f.pkcs7Source, f.sourceTimeout
 	f.mu.Unlock()
 	var created provider.IDaaSCredentialProvider
@@ -505,6 +527,11 @@ func (f *IDaaSCredentialProviderFactory) acquireCredentialProvider(scope string,
 	} else {
 		machine := implementation.NewIDaaSMachineCredentialProviderForScope(cfg, scope, effectiveStaleValueBehavior(cfg), client)
 		machine.WithCredentialSources(oidcSource, pkcs7Source, sourceTimeout).WithLifecycleContext(baseCtx)
+		if pluginHTTPClient != nil && pluginHTTPClient.RequireVerifiedTLS() == nil {
+			machine.WithPluginHTTPClient(pluginHTTPClient, nil)
+		} else if pluginHTTPError != nil {
+			machine.WithPluginHTTPClient(nil, pluginHTTPError)
+		}
 		created = machine
 		custom := cfg.AuthnConfiguration.AuthnMethod == enums.TokenAuthnMethodOidc && oidcSource != nil || cfg.AuthnConfiguration.AuthnMethod == enums.TokenAuthnMethodPkcs7 && pkcs7Source != nil
 		ctx, cancel := context.WithTimeout(baseCtx, implementation.CredentialTimeout(cfg, custom, sourceTimeout))
@@ -750,4 +777,11 @@ func (f *IDaaSCredentialProviderFactory) GetProxyConfig() *config.ProxyConfigura
 		return nil
 	}
 	return f.resolvedProxyConfig.Clone()
+}
+
+// GetPluginHTTPClient returns the HTTP client bound to a plugin invocation.
+// The client is borrowed for the invocation and must not be closed or modified.
+// Derived contexts preserve the binding. A missing binding returns nil, nil.
+func (f *IDaaSCredentialProviderFactory) GetPluginHTTPClient(ctx context.Context) (http.HttpClient, error) {
+	return implementation.PluginHTTPClient(ctx)
 }

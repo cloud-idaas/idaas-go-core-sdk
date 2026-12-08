@@ -904,11 +904,7 @@ func TestClassifyReadBodyError(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := classifyReadBodyError(tt.err, tt.statusCode)
-			httpErr, ok := got.(*errors.HttpError)
-			if !ok {
-				t.Fatalf("classifyReadBodyError returned %T, want *errors.HttpError", got)
-			}
+			httpErr := classifyReadBodyError(tt.err, tt.statusCode)
 			if httpErr.Code != tt.wantCode {
 				t.Errorf("Code = %q, want %q", httpErr.Code, tt.wantCode)
 			}

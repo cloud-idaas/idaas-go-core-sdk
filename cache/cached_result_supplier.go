@@ -29,11 +29,13 @@ type CachedResultSupplier[T any] struct {
 	// baseCtx 控制共享刷新生命周期；factory Reset 时取消。
 	// 刷新从该上下文派生超时，nil 时使用 context.Background()。
 	baseCtx             context.Context
-	refreshLockWait     time.Duration    // 等待共享刷新的软上限；Token STRICT 超时报错，LENIENT 仅可回退未过期值
-	asyncRefreshTimeout time.Duration    // 刷新 worker 整体预算；Core 按凭证源与串行 HTTP 请求的完整预算配置
-	staleRetryBackoff   time.Duration    // 刷新失败后的退避窗口；Token 策略按 failureMode 决定报错或返回未过期值
-	lastRefreshFailure  time.Time        // 最近一次刷新失败的时刻；成功后清零
-	lastRefreshErr      error            // 最近一次刷新失败的原因；成功后清零
+	refreshLockWait     time.Duration // 等待共享刷新的软上限；Token STRICT 超时报错，LENIENT 仅可回退未过期值
+	asyncRefreshTimeout time.Duration // 刷新 worker 整体预算；Core 按凭证源与串行 HTTP 请求的完整预算配置
+	staleRetryBackoff   time.Duration // 刷新失败后的退避窗口；Token 策略按 failureMode 决定报错或返回未过期值
+	lastRefreshFailure  time.Time     // 最近一次刷新失败的时刻；成功后清零
+	lastRefreshErr      error         // 最近一次刷新失败的原因；成功后清零
+	keepBackoffDetails  bool
+	lastBackoffDetails  backoffDiagnostic
 	consecutiveFailures int              // 连续刷新失败次数；用于降级事件判定，成功后清零
 	degraded            bool             // Token 缓存已实际回退到仍有效的凭据
 	rejectedRefresh     error            // An authoritative denial invalidated the cached token.
@@ -317,13 +319,8 @@ func (s *CachedResultSupplier[T]) getWithContext(ctx context.Context, includeCau
 			// 仍成立(返回 ErrRefreshInBackoff 而非旧值)。窗口外才同步刷新。
 			// commitRefresh 不区分 staleBehavior 设 lastRefreshFailure,
 			// 故 BLOCK 首次 doRefresh 失败即进退避,后续 BLOCK 调用立即命中本分支。
-			if s.inStaleBackoff(now) {
-				if includeCause {
-					if cause := s.lastRefreshError(); cause != nil {
-						return nil, errors.NewCacheError(ErrRefreshInBackoff.Code, ErrRefreshInBackoff.Message, cause)
-					}
-				}
-				return nil, ErrRefreshInBackoff
+			if err := s.backoffError(now, includeCause); err != nil {
+				return nil, err
 			}
 			return s.doRefresh(ctx)
 		case enums.StaleValueBehaviorAllow:
@@ -395,9 +392,33 @@ func (s *CachedResultSupplier[T]) getWithContext(ctx context.Context, includeCau
 // inStaleBackoff 判断是否仍处于上次刷新失败后的退避窗口内。
 func (s *CachedResultSupplier[T]) inStaleBackoff(now time.Time) bool {
 	s.mu.RLock()
-	last := s.lastRefreshFailure
+	defer s.mu.RUnlock()
+	return s.inStaleBackoffLocked(now)
+}
+
+func (s *CachedResultSupplier[T]) inStaleBackoffLocked(now time.Time) bool {
+	return !s.lastRefreshFailure.IsZero() && now.Sub(s.lastRefreshFailure) < s.staleRetryBackoff
+}
+
+func (s *CachedResultSupplier[T]) backoffError(now time.Time, includeCause bool) error {
+	s.mu.RLock()
+	if !s.inStaleBackoffLocked(now) {
+		s.mu.RUnlock()
+		return nil
+	}
+	var cause error
+	if includeCause {
+		cause = s.lastRefreshErr
+	}
+	details := s.lastBackoffDetails
 	s.mu.RUnlock()
-	return !last.IsZero() && now.Sub(last) < s.staleRetryBackoff
+	if cause == nil && details != nil {
+		cause = details()
+	}
+	if cause == nil {
+		return ErrRefreshInBackoff
+	}
+	return errors.NewCacheError(ErrRefreshInBackoff.Code, ErrRefreshInBackoff.Message, cause)
 }
 
 func (s *CachedResultSupplier[T]) lastRefreshError() error {
@@ -748,6 +769,17 @@ func (s *CachedResultSupplier[T]) commitRefresh(
 	call *inflightCall[T],
 ) {
 	var events []RefreshEvent
+	var details backoffDiagnostic
+	s.mu.RLock()
+	keepBackoffDetails := s.keepBackoffDetails
+	s.mu.RUnlock()
+	if err != nil && keepBackoffDetails {
+		if rejected, ok := err.(tokenrefresh.Rejection); ok {
+			details = snapshotBackoffDiagnostic(rejected.Cause)
+		} else {
+			details = snapshotBackoffDiagnostic(err)
+		}
+	}
 
 	// scoped anon func:临界区 panic 也释放 mu。
 	func() {
@@ -761,6 +793,7 @@ func (s *CachedResultSupplier[T]) commitRefresh(
 				s.rejectedRefresh = nil
 				s.lastRefreshFailure = time.Time{}
 				s.lastRefreshErr = nil
+				s.lastBackoffDetails = nil
 				wasDegraded := s.consecutiveFailures > 0
 				if s.tokenPolicy {
 					wasDegraded = s.degraded
@@ -779,6 +812,7 @@ func (s *CachedResultSupplier[T]) commitRefresh(
 				}
 				s.lastRefreshFailure = s.nowLocked()
 				s.lastRefreshErr = err
+				s.lastBackoffDetails = details
 				wasDegraded := s.consecutiveFailures > 0
 				s.consecutiveFailures++
 				cf := s.consecutiveFailures
@@ -826,6 +860,7 @@ func (s *CachedResultSupplier[T]) Invalidate() {
 	s.generation++
 	s.lastRefreshFailure = time.Time{}
 	s.lastRefreshErr = nil
+	s.lastBackoffDetails = nil
 	s.consecutiveFailures = 0
 	s.degraded = false
 	s.mu.Unlock()
@@ -894,6 +929,16 @@ func (s *CachedResultSupplier[T]) WithTokenPolicy(mode enums.FailureMode) *Cache
 	return s
 }
 
+// WithSafeBackoffDiagnostics enables sanitized causes on backoff errors.
+// Configure it before using a credential supplier. The default behavior of
+// Get and GetWithContext retains the original sentinel.
+func (s *CachedResultSupplier[T]) WithSafeBackoffDiagnostics() *CachedResultSupplier[T] {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.keepBackoffDetails = true
+	return s
+}
+
 func (s *CachedResultSupplier[T]) tokenDelivery(result *RefreshResult[T], err error, fallback, includeCause bool) (*RefreshResult[T], error) {
 	var event *RefreshEvent
 	s.mu.Lock()
@@ -905,9 +950,6 @@ func (s *CachedResultSupplier[T]) tokenDelivery(result *RefreshResult[T], err er
 	}()
 	if s.baseCtx != nil && s.baseCtx.Err() != nil {
 		return nil, s.baseCtx.Err()
-	}
-	if err == ErrRefreshInBackoff && includeCause && s.lastRefreshErr != nil {
-		return nil, errors.NewCacheError(ErrRefreshInBackoff.Code, ErrRefreshInBackoff.Message, s.lastRefreshErr)
 	}
 	if err != nil {
 		return nil, err
@@ -961,10 +1003,8 @@ func (s *CachedResultSupplier[T]) getToken(ctx context.Context, includeCause boo
 	}
 	if !now.Before(cached.StaleTime) {
 		var result *RefreshResult[T]
-		var err error
-		if s.inStaleBackoff(now) {
-			err = ErrRefreshInBackoff
-		} else {
+		err := s.backoffError(now, includeCause)
+		if err == nil {
 			result, err = s.doRefresh(ctx)
 		}
 		if err != nil && mode == enums.FailureModeLenient && ctx.Err() == nil && s.now().Before(cached.ExpiresAt) {

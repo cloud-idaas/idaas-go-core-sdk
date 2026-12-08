@@ -272,7 +272,7 @@ func (p *HumanFederatedOidcTokenProvider) getSupplier() *cache.CachedResultSuppl
 				mode = enums.FailureModeStrict
 			}
 		}
-		p.supplier.WithTokenPolicy(mode)
+		p.supplier.WithTokenPolicy(mode).WithSafeBackoffDiagnostics()
 		// 设置 scope 使 RefreshEvent 能携带 scope 信息。
 		p.supplier.WithScope(p.scope)
 		// 注入 factory baseCtx:device flow 后台刷新 worker

@@ -25,8 +25,10 @@ import (
 // 支持 8 种认证方式的 switch
 type IDaaSMachineCredentialProvider struct {
 	*AbstractRefreshedCredentialProvider
-	config     *config.IDaaSClientConfig
-	httpClient sdkhttp.HttpClient
+	config           *config.IDaaSClientConfig
+	httpClient       sdkhttp.HttpClient
+	pluginHTTPClient sdkhttp.HttpClient
+	pluginHTTPError  error
 	// scope 构造时绑定、之后不变，所有 grant 都发送它。
 	// 不读 config.Scope：factory 按 scope 为每个 scope 各建一个 provider，共享同一份 config。
 	scope         string
@@ -95,7 +97,7 @@ func NewIDaaSMachineCredentialProviderForScope(
 	if err != nil {
 		mode = enums.FailureModeStrict
 	}
-	mcp.supplier.WithTokenPolicy(mode).WithAsyncRefreshTimeout(CredentialTimeout(cfg, false, 0))
+	mcp.supplier.WithTokenPolicy(mode).WithSafeBackoffDiagnostics().WithAsyncRefreshTimeout(CredentialTimeout(cfg, false, 0))
 
 	return mcp
 }
@@ -313,9 +315,29 @@ func (p *IDaaSMachineCredentialProvider) getOidcCredentialForDeployEnv(ctx conte
 	return tokenResp, nil
 }
 
-// getPluginCredential 通过插件获取凭证 (ctx 透传到插件,支持取消/超时)
-// 与 Java SDK OAuth2TokenUtil.getTokenWithPlugin() 对齐：
-// 直接委托给插件实现，SDK 不发起 HTTP 请求
+type pluginHTTPClientKey struct{}
+
+type pluginHTTPTransport struct {
+	client sdkhttp.HttpClient
+	err    error
+}
+
+// PluginHTTPClient reads the request-scoped transport, including through
+// contexts derived by a delegating plugin.
+func PluginHTTPClient(ctx context.Context) (sdkhttp.HttpClient, error) {
+	if ctx == nil {
+		return nil, nil
+	}
+	transport, _ := ctx.Value(pluginHTTPClientKey{}).(pluginHTTPTransport)
+	return transport.client, transport.err
+}
+
+// WithPluginHTTPClient binds the factory-owned transport before the provider is used.
+func (p *IDaaSMachineCredentialProvider) WithPluginHTTPClient(client sdkhttp.HttpClient, err error) {
+	p.pluginHTTPClient, p.pluginHTTPError = client, err
+}
+
+// getPluginCredential 通过插件获取凭证，并将取消和超时传给插件。
 func (p *IDaaSMachineCredentialProvider) getPluginCredential(ctx context.Context) (*credential.IDaaSTokenResponse, error) {
 	pluginName := p.config.AuthnConfiguration.PluginName
 	// 查注册表前先校验 pluginName 非空（防御性：即使调用方绕过了 validator 也不会用空名查注册表）
@@ -335,6 +357,9 @@ func (p *IDaaSMachineCredentialProvider) getPluginCredential(ctx context.Context
 		defer cancel()
 	}
 	if snapshot, ok := pluginProvider.(provider.PluginCredentialProviderWithConfig); ok {
+		if p.pluginHTTPClient != nil || p.pluginHTTPError != nil {
+			ctx = context.WithValue(ctx, pluginHTTPClientKey{}, pluginHTTPTransport{client: p.pluginHTTPClient, err: p.pluginHTTPError})
+		}
 		return snapshot.GetIDaaSCredentialWithConfig(ctx, p.scope, p.config.Clone())
 	}
 	if err := acquirePluginInvocation(ctx); err != nil {

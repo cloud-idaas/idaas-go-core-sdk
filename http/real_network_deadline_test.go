@@ -1,6 +1,7 @@
 package http
 
 import (
+	"bytes"
 	"crypto/x509"
 	"net"
 	stdhttp "net/http"
@@ -54,13 +55,19 @@ func TestRealNetworkReadBudgetsAndRecovery(t *testing.T) {
 		case "/slow-headers":
 			<-r.Context().Done()
 		case "/slow-body":
+			w.Header().Set("X-Acs-Request-Id", "req-eiam-timeout")
 			w.Header().Set("Content-Length", "10")
 			_, _ = w.Write([]byte("a"))
 			w.(stdhttp.Flusher).Flush()
 			<-r.Context().Done()
 		case "/truncated":
+			w.Header().Set("X-Acs-Request-Id", "invalid identifier")
+			w.Header().Set(constants.HeaderXRequestId, "req-truncated")
 			w.Header().Set("Content-Length", "10")
 			_, _ = w.Write([]byte("a"))
+		case "/oversized":
+			w.Header().Set(constants.HeaderXRequestIdAlt, "req-oversized")
+			_, _ = w.Write(bytes.Repeat([]byte("a"), maxResponseBodySize+1))
 		default:
 			_, _ = w.Write([]byte("ok"))
 		}
@@ -75,16 +82,20 @@ func TestRealNetworkReadBudgetsAndRecovery(t *testing.T) {
 	if transport.TLSClientConfig.InsecureSkipVerify {
 		t.Fatal("TLS verification must remain enabled")
 	}
-	for _, tt := range []struct{ path, code string }{
-		{"/slow-headers", constants.ReadTimeOut},
-		{"/slow-body", constants.ReadTimeOut},
-		{"/truncated", constants.ResponseTruncated},
+	for _, tt := range []struct{ path, code, requestID string }{
+		{"/slow-headers", constants.ReadTimeOut, ""},
+		{"/slow-body", constants.ReadTimeOut, "req-eiam-timeout"},
+		{"/truncated", constants.ResponseTruncated, "req-truncated"},
+		{"/oversized", constants.ResponseTooLarge, "req-oversized"},
 	} {
 		t.Run(tt.path, func(t *testing.T) {
 			started := time.Now()
 			response, err := c.Get(server.URL+tt.path, nil)
 			if response != nil || !sdkerrors.HasCode(err, tt.code) {
 				t.Fatalf("unexpected controlled response failure: %T", err)
+			}
+			if requestID := sdkerrors.RequestIdOf(err); requestID != tt.requestID {
+				t.Fatalf("request ID = %q, want %q", requestID, tt.requestID)
 			}
 			if tt.code == constants.ReadTimeOut {
 				if elapsed := time.Since(started); elapsed < 100*time.Millisecond || elapsed > 3*time.Second {

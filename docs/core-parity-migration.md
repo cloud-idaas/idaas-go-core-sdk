@@ -1,6 +1,9 @@
 # Configuration and migration
 
-This guide describes Core `v0.1.0-beta.2`. Basic configuration and authentication fields are in the [README](../README.md#configuration-file-description).
+This guide describes the current Core source checkout, including the changes listed under
+[Unreleased](../CHANGELOG.md#unreleased). It is not a reference for an older published tag;
+use the documentation from that tag when integrating a published version. Basic configuration
+and authentication fields are in the [README](../README.md#configuration-file-description).
 
 ## Terms used in this guide
 
@@ -30,7 +33,31 @@ Use keyed struct literals for types with added fields.
 
 Legacy plugin calls may outlive caller cancellation. A new initialization waits for such calls
 before publishing another identity; `LegacyPluginCallInProgress` means retry after the call exits.
-See [CHANGELOG](../CHANGELOG.md#breaking-changes) for earlier unreleased API migrations.
+See [CHANGELOG](../CHANGELOG.md#breaking-changes) for the earlier Beta API migrations.
+
+### Plugin HTTP transport
+
+Configuration-aware plugins can borrow a factory-owned HTTP client through
+`factory.GetInstance().GetPluginHTTPClient(ctx)` in `GetIDaaSCredentialWithConfig`.
+The matching Alibaba Cloud authentication plugin uses this binding unless its own
+`WithHTTPClient` override is set. Other plugins must explicitly adopt the binding.
+
+| Configuration | EIAM transport used by the matching Alibaba Cloud plugin |
+| --- | --- |
+| Default Core HTTP client | Borrows the same built-in client from initialization warmup through subsequent refreshes; its proxy route is fixed at initialization |
+| Core `WithHttpClient(custom)` | Borrows a separate built-in client, configured from Core's `HttpConfiguration` and the custom client's `ResolvedProxyConfig()` snapshot. If no snapshot is available, this client connects directly and ignores environment proxy settings |
+| Plugin `WithHTTPClient(custom)` | Uses the plugin's explicitly injected client instead of the borrowed client; the caller controls its routing, timeouts and lifecycle |
+
+Injecting a custom Core client does not transfer its custom CA settings, hooks or other transport
+behavior to the separate plugin client. If EIAM requests need those behaviors, inject an appropriate
+client into the plugin and replace its registry entry before initializing Core. PAM business requests
+use their own client; configure that transport separately when the routes must match.
+
+The borrowed client must not be modified, closed or retained beyond the invocation. Derived contexts
+preserve the binding; a context without a binding returns `(nil, nil)`. A non-nil error means transport
+preparation failed and must be handled. The factory releases its owned idle connections on failed
+initialization or `Reset`; caller-injected clients remain caller-owned. Stop using old providers before
+resetting and acquire new providers after reinitialization.
 
 ## Initialization and scope
 
@@ -192,15 +219,18 @@ their own repository/version. Go akless adapters inherit Core metadata through t
 `WithUserAgentConfiguration` configures it for advanced constructors.
 The official plugin preserves its upstream SDK User-Agent and `ALIBABA_CLOUD_USER_AGENT` while adding Core/plugin metadata.
 
+## 从 Go v0.1.1-beta.0 升级到当前源码
+
+以下说明以 `v0.1.1-beta.0` 为升级源版本，目标为本文所述的当前源码；未发布变更见 [Unreleased](../CHANGELOG.md#unreleased)。
+
+- `config.HttpConfiguration` 保留原有八个字段及其顺序，既有位置字面量可继续编译。程序化设置代理时将独立的 `config.ProxyConfiguration` 传给 `factory.InitWithConfigAndProxy`。
+- 通用缓存的 `Get` 和 `GetWithContext` 在过期回退时返回原哨兵，直接比较指针仍有效。需要诊断链的调用方可使用 `GetWithContextAndCause`，通过 `errors.Is` 匹配哨兵和刷新原因。
+- 依赖旧通用连接错误码进行重试或告警的调用方，需要覆盖 `ConnectionRefused`、`ConnectError`、`ProxyError` 和 `ProxyConnectError`。带错误返回值的默认客户端构造器会对非法代理配置返回 `InvalidProxyConfiguration`。
+- JSON 中显式设置 `useHttpsProxy: false` 或 Go 中显式设置 `UseHttpsProxy` 为 false 时强制直连。需要使用环境代理时，请省略文件中的 `useHttpsProxy` 和 `httpsProxy`。启用文件代理时应同时填写 URL；保留空 URL 会直连。
+- 自定义 Core HTTP 客户端决定 Core 请求的实际路由，但插件借用的是另一客户端，只继承公开的代理快照；没有快照时插件直连。需要自定义证书或其他传输行为时，须在插件中显式注入客户端，详见[插件 HTTP 传输](#plugin-http-transport)。PAM 请求的传输需独立配置。便捷工厂继承 Core 超时，PAM 默认校验证书，跳过校验须在适配器中显式启用。
+
 ## Release boundary
 
 Publish Core first, then matching plugins and downstream SDKs.
 Resolve dependencies and checksums from the published module and run `go mod verify` with `GOWORK=off`
 before downstream release. See [release instructions](../RELEASE.md).
-
-### Go v0.1.1-beta.0 调用方迁移
-
-- `config.HttpConfiguration` 保留原有八个字段及其顺序，既有位置字面量可继续编译。程序化设置代理时将独立的 `config.ProxyConfiguration` 传给 `factory.InitWithConfigAndProxy`。
-- 通用缓存的 `Get` 和 `GetWithContext` 在过期回退时返回原哨兵，直接比较指针仍有效。需要诊断链的调用方可使用 `GetWithContextAndCause`，通过 `errors.Is` 匹配哨兵和刷新原因。
-- 依赖旧通用连接错误码进行重试或告警的调用方，需要覆盖 `ConnectionRefused`、`ConnectError`、`ProxyError` 和 `ProxyConnectError`。带错误返回值的默认客户端构造器会对非法代理配置返回 `InvalidProxyConfiguration`。
-- JSON 中显式设置 `useHttpsProxy:false` 会回退到环境开关，即使同时指定了 `useEnvProxy:false`。要求程序化直连时，请显式设置 `UseHttpsProxy` 为 false。启用文件代理时应同时填写 URL；保留空 URL 会直连。启用自定义 HTTP 客户端时，其自身决定实际路由；需要 Token 与 PAM 请求遵循相同策略的调用方应为两端配置对应的传输。便捷工厂继承 Core 超时，PAM 默认校验证书，跳过校验须在适配器中显式启用。

@@ -11,7 +11,9 @@
 // # 配置冻结
 //
 // Initialize 成功后,config 视为**冻结**:SDK 不支持运行期热更新字段值。
-// 如需变更 clientId/endpoints/authnMethod 等,须重建 CredentialProvider(新 factory.Initialize)。
+// 如需变更 clientId/endpoints/authnMethod 等,先停止使用旧 Provider,调用 factory.Reset(),
+// 再通过 factory.Init / factory.InitWithConfig 初始化并获取新的 Provider。
+// 已初始化时再次调用初始化方法会直接返回 nil,不会应用新配置。
 // 这与 Java/Python SDK 一致——配置是构建期契约,而非运行期可变状态。
 // 运行期可变的只有凭证内容本身(token 刷新),配置形态不变。
 //

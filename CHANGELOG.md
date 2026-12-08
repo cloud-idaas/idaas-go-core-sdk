@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- The Alibaba Cloud authentication plugin can reuse Core’s verified HTTP transport from warmup through refresh.
+- Explicit JSON `useHttpsProxy: false` selects a direct connection even when the environment proxy is enabled. Omit both proxy fields to use the environment setting.
+- Credential providers retain sanitized refresh diagnostics during backoff. Match `cache.ErrRefreshInBackoff` with `errors.Is`.
+- HTTP response body errors retain a valid request ID from the response headers.
+
+## [v0.1.1-beta.0]
+
 Target: **v0.1.1-beta.0**. See [configuration and migration](docs/core-parity-migration.md).
 
 ### Added

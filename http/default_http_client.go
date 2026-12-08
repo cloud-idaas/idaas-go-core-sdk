@@ -357,17 +357,17 @@ func (c *DefaultHttpClient) ExecuteContext(ctx context.Context, request *domain.
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodySize+1))
 	if err != nil {
 		if code := phase.timeoutCode(); code != "" {
-			return nil, newHTTPFailure(code, "HTTP phase deadline exceeded", resp.StatusCode, context.DeadlineExceeded)
+			return nil, responseBodyFailure(resp, newHTTPFailure(code, "HTTP phase deadline exceeded", resp.StatusCode, context.DeadlineExceeded))
 		}
-		return nil, classifyReadBodyError(err, resp.StatusCode)
+		return nil, responseBodyFailure(resp, classifyReadBodyError(err, resp.StatusCode))
 	}
 	if int64(len(body)) > maxResponseBodySize {
-		return nil, newHTTPFailure(
+		return nil, responseBodyFailure(resp, newHTTPFailure(
 			constants.ResponseTooLarge,
 			fmt.Sprintf("response body exceeds %d-byte limit (got %d bytes)", maxResponseBodySize, len(body)),
 			resp.StatusCode,
 			nil,
-		)
+		))
 	}
 
 	httpResp := &domain.HttpResponse{
@@ -496,7 +496,7 @@ func classifyHttpErrorWithContext(err error, usedProxy, beforeTLS bool) error {
 
 // classifyReadBodyError 对 io.ReadAll 返回的错误做精确分类。
 // context.Canceled 是调用方主动取消，映射为 ClientError 而非 ReadTimeOut，避免误导重试。
-func classifyReadBodyError(err error, statusCode int) error {
+func classifyReadBodyError(err error, statusCode int) *errors.HttpError {
 	if stderrors.Is(err, context.Canceled) {
 		return newHTTPFailure(constants.ClientError, "read cancelled by context", statusCode, err)
 	}

@@ -66,7 +66,7 @@ func (e OAuth2Error) GoString() string { return e.String() }
 
 func (e *OAuth2Error) logCode() string {
 	switch e.OAuthCode {
-	case "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client",
+	case "invalid_request", "invalid_client", "invalid_client_credential", "invalid_grant", "unauthorized_client",
 		"unsupported_grant_type", "unsupported_response_type", "invalid_scope",
 		"access_denied", "server_error", "temporarily_unavailable", "invalid_token",
 		"insufficient_scope", "authorization_pending", "slow_down", "expired_token",

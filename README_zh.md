@@ -154,7 +154,7 @@ func main() {
 
 **通过环境变量指定代理**
 
-在文件中省略上述两个字段，或将 `useHttpsProxy` 设为 `false`，然后在启动应用前执行：
+在文件中省略上述两个字段即可使用环境代理配置。显式设置 `useHttpsProxy: false` 时强制直连。启动应用前执行：
 
 ```sh
 export IDAAS_USE_HTTPS_PROXY=true
@@ -221,6 +221,10 @@ Device Code 用于当前程序不直接接收浏览器登录回调的场景：�
 stdout 重定向后如需设备授权，请在初始化前设置 `factory.GetInstance().WithUserCodeHandler(...)`。
 从旧的未绑定 HUMAN 磁盘缓存升级时，需要重新授权一次。
 
+### 人员联邦本地调试
+
+配置 `HUMAN + OIDC + COMPUTER`，通过设备授权获取人员会话，再以 OIDC 断言换取目标应用凭据。人员客户端与目标应用的 clientId、scope 分开配置；会话缓存按实例和端点隔离。参见[配置、缓存迁移和启动步骤](docs/human-federation.md)。
+
 ### 插件配置示例
 
 初始化前安装并注册插件。官方阿里云插件通过匿名导入注册：
@@ -232,6 +236,8 @@ import _ "github.com/cloud-idaas/idaas-go-core-alibabacloud-authentication-plugi
 设置 `authnMethod=PLUGIN`、`pluginName=alibabacloudPluginCredentialProvider`。
 该插件还需要顶层 `openApiEndpoint`，并通过自身凭据链获取阿里云凭证。
 通用插件不要求 OpenAPI 端点。插件版本须与 Core 返回值契约匹配，见[插件迁移](docs/core-parity-migration.md#compatibility)。
+
+配套插件的默认传输复用、自定义 Core／插件客户端及资源归属，见[插件 HTTP 传输](docs/core-parity-migration.md#plugin-http-transport)。
 
 ## 令牌交换
 
@@ -301,7 +307,3 @@ subject 类型默认为 Access Token；scope 缺省时使用提供者的默认�
 ## 许可证
 
 [Apache License 2.0](LICENSE)。
-
-## 人员联邦本地调试
-
-配置 `HUMAN + OIDC + COMPUTER`，通过设备授权获取人员会话，再以 OIDC 断言换取目标应用凭据。人员客户端与目标应用的 clientId、scope 分开配置；会话缓存按实例和端点隔离。参见[配置、缓存迁移和启动步骤](docs/human-federation.md)。

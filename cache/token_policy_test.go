@@ -3,12 +3,16 @@ package cache
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
+	sdkerrors "github.com/cloud-idaas/idaas-go-core-sdk/errors"
 	"github.com/cloud-idaas/idaas-go-core-sdk/internal/tokenrefresh"
 )
 
@@ -275,5 +279,47 @@ func TestTokenBackoffDiagnosticPreservesLegacySentinel(t *testing.T) {
 	}
 	if result, err := s.GetWithContextAndCause(context.Background()); result != nil || !errors.Is(err, ErrRefreshInBackoff) || !errors.Is(err, failure) {
 		t.Fatalf("详细错误缺失或返回过期值：%v", err)
+	}
+}
+
+func TestCredentialBackoffReturnsDetachedSafeDiagnostics(t *testing.T) {
+	now := time.Now()
+	const secret = "offline-secret-marker"
+	const requestID = "request-42"
+	failure := sdkerrors.NewHttpError(constants.ReadTimeOut, "access_token="+secret, 504,
+		fmt.Errorf("secret=%s: %w", secret, context.DeadlineExceeded)).WithRequestId(requestID)
+	failure.RawBody = secret
+	var refreshes int
+	s := NewCachedResultSupplier(func(context.Context) (*RefreshResult[string], error) {
+		refreshes++
+		return nil, failure
+	}, enums.StaleValueBehaviorRefresh).WithTokenPolicy(enums.FailureModeStrict).WithSafeBackoffDiagnostics()
+	s.cachedResult = &RefreshResult[string]{Value: "old", StaleTime: now.Add(-time.Minute), ExpiresAt: now.Add(-time.Second)}
+
+	if _, err := s.Get(); err != failure {
+		t.Fatalf("first refresh changed its original error: %v", err)
+	}
+	failure.Code = "modified-by-caller"
+	for i := 0; i < 2; i++ {
+		_, err := s.Get()
+		var cause *sdkerrors.HttpError
+		if !errors.Is(err, ErrRefreshInBackoff) || !errors.Is(err, context.DeadlineExceeded) ||
+			!errors.As(err, &cause) || cause.Code != constants.ReadTimeOut || cause.RequestId() != requestID ||
+			cause.StatusCode != 504 || cause.RawBody != "" {
+			t.Fatalf("backoff diagnostics are incomplete: %v", err)
+		}
+		for _, formatted := range []string{fmt.Sprintf("%v", err), fmt.Sprintf("%+v", err), fmt.Sprintf("%#v", err)} {
+			if strings.Contains(formatted, secret) {
+				t.Fatal("backoff exposed sensitive source diagnostics")
+			}
+		}
+		cause.Code = "modified-backoff-copy"
+	}
+	if refreshes != 1 {
+		t.Fatalf("backoff issued %d refreshes", refreshes)
+	}
+	s.Invalidate()
+	if s.lastBackoffDetails != nil {
+		t.Fatal("invalidation kept diagnostics from an old refresh")
 	}
 }
