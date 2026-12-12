@@ -11,6 +11,8 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/domain"
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
 	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
+	sdkhttp "github.com/cloud-idaas/idaas-go-core-sdk/http"
+	"github.com/cloud-idaas/idaas-go-core-sdk/retry"
 	"github.com/cloud-idaas/idaas-go-core-sdk/util"
 )
 
@@ -67,7 +69,7 @@ func (u *OAuth2TokenUtil) postFormWithValidation(
 	ctx context.Context, endpoint, formEncoded string,
 	extraHeaders map[string]string, out interface{},
 	validate func(*credential.IDaaSTokenResponse) error,
-) error {
+) (failure error) {
 	headers := make(map[string]string, 1+len(extraHeaders))
 	headers[constants.HeaderContentType] = constants.ContentTypeFormUrlEncoded
 	for k, v := range extraHeaders {
@@ -79,18 +81,26 @@ func (u *OAuth2TokenUtil) postFormWithValidation(
 	}
 
 	requestStartedAt := time.Now()
-	resp, err := u.httpClient.ExecuteContext(ctx, &domain.HttpRequest{
+	resp, metadata, err := sdkhttp.ExecuteContextWithRetryMetadata(u.httpClient, ctx, &domain.HttpRequest{
 		Method:      enums.HttpMethodPost,
 		URL:         endpoint,
 		Headers:     headers,
 		Body:        formEncoded,
 		ContentType: enums.ContentTypeForm,
 	})
+	defer func() { failure = errors.WithRetryMetadata(failure, metadata) }()
 	if err != nil {
+		if metadata != (retry.Metadata{}) {
+			attached := errors.WithRetryMetadata(err, metadata)
+			if retry.FromError(attached) == metadata {
+				return attached
+			}
+			return errors.NewHttpError("TransportError", "Token HTTP request failed", metadata.HTTPStatus(), err)
+		}
 		return err
 	}
 	if !resp.IsSuccess() {
-		return parseOAuth2Error(resp)
+		return parseOAuth2ErrorWithRetryMetadata(resp, metadata)
 	}
 	if err := json.Unmarshal(resp.Body, out); err != nil {
 		// 带 requestId：解析失败意味着服务端返回预期外结构，正是最需对账的场景。
@@ -128,6 +138,11 @@ func (u *OAuth2TokenUtil) postFormWithValidation(
 //
 // 入参收整个 *domain.HttpResponse 而非 (statusCode, body)，因为 requestId 可能在响应头里。
 func parseOAuth2Error(resp *domain.HttpResponse) error {
+	return parseOAuth2ErrorWithRetryMetadata(resp, retry.Snapshot(resp.StatusCode, resp.Headers))
+}
+
+func parseOAuth2ErrorWithRetryMetadata(resp *domain.HttpResponse, metadata retry.Metadata) (failure error) {
+	defer func() { failure = errors.WithRetryMetadata(failure, metadata) }()
 	statusCode := resp.StatusCode
 	requestId := resp.RequestId()
 
@@ -139,7 +154,7 @@ func parseOAuth2Error(resp *domain.HttpResponse) error {
 	if jsonErr := json.Unmarshal(resp.Body, &oauthErr); jsonErr == nil && oauthErr.OAuthCode != "" {
 		oauthErr.HTTPStatus = statusCode
 		oauthErr.RawBody = truncatedBody
-		parsed := oauthErr.WithRequestId(requestId)
+		parsed := errors.WithRetryMetadata(oauthErr.WithRequestId(requestId), metadata).(*errors.OAuth2Error)
 		if statusCode >= 500 {
 			// Never copy response diagnostics into automatic logs. Raw fields remain
 			// available through errors.As for explicitly controlled troubleshooting.
@@ -165,6 +180,7 @@ func parseOAuth2Error(resp *domain.HttpResponse) error {
 		nil,
 	).WithRequestId(requestId)
 	httpErr.RawBody = truncatedBody
+	httpErr = errors.WithRetryMetadata(httpErr, metadata).(*errors.HttpError)
 	if statusCode >= 500 {
 		return errors.NewServerError(
 			constants.ServerError,

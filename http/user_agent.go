@@ -13,6 +13,7 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/config"
 	"github.com/cloud-idaas/idaas-go-core-sdk/domain"
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
+	"github.com/cloud-idaas/idaas-go-core-sdk/retry"
 )
 
 const (
@@ -161,8 +162,14 @@ func (c *userAgentClient) Execute(request *domain.HttpRequest) (*domain.HttpResp
 	return c.ExecuteContext(context.Background(), request)
 }
 func (c *userAgentClient) ExecuteContext(ctx context.Context, request *domain.HttpRequest) (*domain.HttpResponse, error) {
+	resp, _, err := c.executeWithRetryMetadata(ctx, request)
+	return resp, err
+}
+
+// executeWithRetryMetadata forwards receive-time hints through UA wrapping.
+func (c *userAgentClient) executeWithRetryMetadata(ctx context.Context, request *domain.HttpRequest) (*domain.HttpResponse, retry.Metadata, error) {
 	if request == nil {
-		return c.delegate.ExecuteContext(ctx, request)
+		return ExecuteContextWithRetryMetadata(c.delegate, ctx, request)
 	}
 	snapshot := *request
 	snapshot.Headers = make(map[string]string, len(request.Headers)+1)
@@ -176,7 +183,7 @@ func (c *userAgentClient) ExecuteContext(ctx context.Context, request *domain.Ht
 	if !explicit {
 		snapshot.Headers["User-Agent"] = c.value
 	}
-	return c.delegate.ExecuteContext(ctx, &snapshot)
+	return ExecuteContextWithRetryMetadata(c.delegate, ctx, &snapshot)
 }
 func (c *userAgentClient) Get(rawURL string, headers map[string]string) (*domain.HttpResponse, error) {
 	return c.Execute(&domain.HttpRequest{Method: enums.HttpMethodGet, URL: rawURL, Headers: headers})

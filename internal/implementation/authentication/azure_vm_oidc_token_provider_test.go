@@ -131,8 +131,8 @@ func TestAzureVmOidcTokenProvider_CacheHitWhenNotExpiring(t *testing.T) {
 	}
 }
 
-func TestAzureVmOidcTokenProvider_RefreshWhenSoonExpiring(t *testing.T) {
-	// 9 分钟后过期 -> 小于 10 分钟阈值 -> 必须刷新
+func TestAzureVmOidcTokenProvider_RefreshAtFixedPlan(t *testing.T) {
+	// Short TTL uses its fixed proportional refresh plan.
 	soonExpireToken := makeFakeJwtForAzure(time.Now().Add(9 * time.Minute).Unix())
 	farExpireToken := makeFakeJwtForAzure(time.Now().Add(time.Hour).Unix())
 	soonExpireOn := time.Now().Add(9 * time.Minute).Unix()
@@ -152,10 +152,13 @@ func TestAzureVmOidcTokenProvider_RefreshWhenSoonExpiring(t *testing.T) {
 	}
 
 	provider := NewAzureVmOidcTokenProvider(mock)
+	clock := &metadataTestClock{}
+	clock.bind(&provider.metadataSource)
 	first, err := provider.GetOidcToken()
 	if err != nil {
 		t.Fatalf("first call failed: %v", err)
 	}
+	clock.set(provider.refreshAt)
 	second, err := provider.GetOidcToken()
 	if err != nil {
 		t.Fatalf("second call failed: %v", err)
@@ -572,6 +575,8 @@ func TestAzureVm_PanicDoesNotExposePayload(t *testing.T) {
 				}, nil
 			}
 			provider := NewAzureVmOidcTokenProvider(mock)
+			clock := &metadataTestClock{}
+			clock.bind(&provider.metadataSource)
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			token, err := provider.GetOidcTokenWithContext(ctx)
@@ -595,6 +600,7 @@ func TestAzureVm_PanicDoesNotExposePayload(t *testing.T) {
 					t.Error("automatic logs expose the panic payload")
 				}
 			}
+			clock.set(provider.retryAt)
 			token, err = provider.GetOidcTokenWithContext(ctx)
 			if err != nil || token != "synthetic-recovered-token" || mock.count() != 2 {
 				t.Fatal("a later request must recover after the failed worker finishes")

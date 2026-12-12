@@ -4,6 +4,7 @@ import "fmt"
 
 // ServerError 服务器错误 (5xx + 读超时)
 type ServerError struct {
+	retryMetadata
 	Code       string
 	Message    string
 	StatusCode int

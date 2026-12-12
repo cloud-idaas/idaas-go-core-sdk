@@ -288,6 +288,8 @@ subject 类型默认为 Access Token；scope 缺省时使用提供者的默认�
 | `ClientRequestCanceled` | 调用方取消或超时，可用 `errors.Is` 区分 |
 | `CachedRefreshInBackoff` | 上次刷新失败及重试退避窗口 |
 
+每个 Provider 的刷新失败共享冷却：依次为 5～6、10～12、20～24、25～30 秒；可重试响应中的有效 `Retry-After` 可要求等待更久。普通读取与凭据到期不重置冷却。`WithClock` 控制凭据期限，冷却使用独立单调时钟。当前刷新轮次的回调错误保留原有身份，后续冷却诊断使用独立的脱敏快照。
+
 使用 `errors.As` 获取错误类型，通过 `ErrorCode()` 判断分类。
 原始响应、完整描述、解包后的原因、令牌 getter 和 JSON 序列化结果可能含凭据，不要记录到日志。
 详见[错误诊断说明](docs/core-parity-migration.md#error-diagnostics)。

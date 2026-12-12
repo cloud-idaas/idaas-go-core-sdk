@@ -148,33 +148,13 @@ func fetchOidcToken(ctx context.Context, cfg *config.IDaaSClientConfig, httpClie
 			tokenPath = constants.K8sServiceAccountTokenPath
 		}
 		oidcTokenProvider = authentication.NewFileOidcTokenProvider(tokenPath)
-	case enums.ClientDeployEnvironmentGoogleVm:
-		// GCP VM OIDC：从元数据服务获取 ID Token
-		// audience 取 issuer 的 origin（scheme://host[:port]），与 IDaaS 联邦凭证侧约定一致
-		if cfg.IssuerEndpoint == "" {
-			return "", errors.NewConfigError(
-				constants.IssuerEndpointNotFound,
-				"issuer endpoint is required as audience source for GCP VM OIDC authentication",
-				nil,
-			)
-		}
-		audience, err := util.ExtractUrlOrigin(cfg.IssuerEndpoint)
+	case enums.ClientDeployEnvironmentGoogleVm, enums.ClientDeployEnvironmentAzureVm:
+		var err error
+		oidcTokenProvider, err = buildDefaultMetadataSource(cfg, httpClient, ctx)
 		if err != nil {
-			return "", errors.NewConfigError(
-				constants.InvalidEndpointFormat,
-				"failed to extract origin from issuer endpoint for GCP VM OIDC audience: "+err.Error(),
-				err,
-			)
+			return "", err
 		}
-		oidcTokenProvider = authentication.NewGcpVmOidcTokenProvider(httpClient, audience)
-	case enums.ClientDeployEnvironmentAzureVm:
-		// Azure VM OIDC：从 IMDS Managed Identity 获取 ID Token
-		// resource 固定为 https://management.azure.com/
-		// 注入调用方 ctx 作为 baseCtx,使后台 IMDS fetch worker 的
-		// refreshCtx(WithTimeout(baseCtx,...)) 能感知调用方取消;否则 baseCtx=nil
-		// 回退 Background,调用方取消后 worker 仍跑到 imdsTimeout 才停(泄漏窗口)。
-		// provider 是 fetchOidcToken 局部变量(每次 GetCredential 新建),注入 per-call ctx 安全。
-		oidcTokenProvider = authentication.NewAzureVmOidcTokenProvider(httpClient).WithBaseContext(ctx).WithImdsTimeout(HTTPBudget(cfg))
+		defer oidcTokenProvider.(interface{ Close() error }).Close()
 	case enums.ClientDeployEnvironmentComputer:
 		// COMPUTER（本地开发模式）：从配置的文件路径读取 OIDC token
 		// 与 KUBERNETES 的区别：不回落到默认 K8s service account 路径，

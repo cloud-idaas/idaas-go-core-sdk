@@ -25,6 +25,7 @@ func TestDoRefresh_PanicDoesNotDeadlock(t *testing.T) {
 	if _, err := supplier.Get(); err == nil {
 		t.Fatal("panic 应转换为错误返回")
 	}
+	supplier.monotonicNow = func() time.Duration { return supplier.retryAt }
 
 	done := make(chan struct{})
 	go func() {
@@ -96,7 +97,7 @@ func TestGetWithContext_StaleFailureBackoff(t *testing.T) {
 		t.Fatalf("退避窗口内应只刷新 1 次，实际 %d 次", got)
 	}
 
-	clock.Advance(defaultStaleRetryBackoff + time.Second)
+	supplier.monotonicNow = func() time.Duration { return supplier.retryAt }
 	_, _ = supplier.Get()
 	if got := atomic.LoadInt32(&calls); got != 2 {
 		t.Fatalf("退避窗口过后应恢复刷新，实际调用 %d 次", got)

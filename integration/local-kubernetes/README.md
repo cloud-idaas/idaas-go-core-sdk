@@ -13,7 +13,7 @@ The scratch test image is built from the local Go test binary; no base image is 
 
 - An isolated Colima profile running k3s, with its API server reachable only over
   the host loopback interface. The examples use `idaas-sdk-lab` and port `16443`.
-- Go 1.27.4 for the executed test binary, Python 3, `kubectl`, `lsof`, and `colima`.
+- Go 1.27.5 for the executed test binary, Python 3, `kubectl`, `lsof`, and `colima`.
   The Go test source also compiles with the repository's Go 1.18 minimum.
 - Enough space for the VM, its official k3s/Colima images, and a test binary.
 

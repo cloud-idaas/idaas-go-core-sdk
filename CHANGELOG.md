@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Coordinate credential refreshes and default GCP/Azure metadata acquisition across concurrent callers; cancelling one caller only stops its own wait.
+- Bound failed-refresh retries with monotonic backoff and valid server retry hints; recheck hard expiry before returning cached credentials.
+- Preserve typed, sanitized retry diagnostics without exposing internal retry scheduling helpers.
 - The Alibaba Cloud authentication plugin can reuse Core’s verified HTTP transport from warmup through refresh.
 - Explicit JSON `useHttpsProxy: false` selects a direct connection even when the environment proxy is enabled. Omit both proxy fields to use the environment setting.
 - Credential providers retain sanitized refresh diagnostics during backoff. Match `cache.ErrRefreshInBackoff` with `errors.Is`.

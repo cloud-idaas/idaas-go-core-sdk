@@ -42,6 +42,14 @@ func readCryptoSeed() int64 {
 	return int64(binary.LittleEndian.Uint64(buf[:]))
 }
 
+// randomUnit shares the seeded, synchronized source with refresh-window jitter,
+// including on Go 1.18 where the global math/rand source is deterministic.
+func randomUnit() float64 {
+	seededMu.Lock()
+	defer seededMu.Unlock()
+	return seededRand.Float64()
+}
+
 // jitter 在 [t + lo, t + hi] 区间内取随机时间。
 //
 // 约束: t <= 返回值 <= expiresAt - SafetyMargin

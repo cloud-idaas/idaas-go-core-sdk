@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cloud-idaas/idaas-go-core-sdk/config"
@@ -29,13 +30,18 @@ type IDaaSMachineTokenExchangeCredentialProvider struct {
 	config     *config.IDaaSClientConfig
 	httpClient http.HttpClient
 	// scope 构造时绑定；req.Scope 为空时使用它 (与 machine provider 的 一致)。
-	scope         string
-	oidcSource    provider.OidcTokenProvider
-	pkcs7Source   provider.Pkcs7AttestedDocumentProvider
-	sourceTimeout time.Duration
-	baseCtx       context.Context
-	cancel        context.CancelFunc
-	ownedHTTP     bool
+	scope            string
+	oidcSource       provider.OidcTokenProvider
+	pkcs7Source      provider.Pkcs7AttestedDocumentProvider
+	sourceTimeout    time.Duration
+	baseCtx          context.Context
+	cancel           context.CancelFunc
+	ownedHTTP        bool
+	metadataOwner    *DefaultMetadataSourceOwner
+	borrowedMetadata bool
+	closeOnce        sync.Once
+	lifecycleMu      sync.Mutex
+	closed           bool
 }
 
 // NewIDaaSMachineTokenExchangeCredentialProvider 创建 IDaaSMachineTokenExchangeCredentialProvider。
@@ -45,11 +51,15 @@ func NewIDaaSMachineTokenExchangeCredentialProvider(
 	scope string,
 	httpClient http.HttpClient,
 ) *IDaaSMachineTokenExchangeCredentialProvider {
+	base, cancel := context.WithCancel(context.Background())
 	return &IDaaSMachineTokenExchangeCredentialProvider{
-		tokenUtil:  oauth2.NewOAuth2TokenUtil(httpClient),
-		config:     cfg,
-		httpClient: httpClient,
-		scope:      scope,
+		tokenUtil:     oauth2.NewOAuth2TokenUtil(httpClient),
+		config:        cfg,
+		httpClient:    httpClient,
+		scope:         scope,
+		baseCtx:       base,
+		cancel:        cancel,
+		metadataOwner: NewDefaultMetadataSourceOwner(cfg, httpClient, base),
 	}
 }
 
@@ -80,6 +90,9 @@ func (p *IDaaSMachineTokenExchangeCredentialProvider) ExchangeTokenWithContext(
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := p.admitExchange(); err != nil {
 		return nil, err
 	}
 	if p.baseCtx != nil {
@@ -117,6 +130,11 @@ func (p *IDaaSMachineTokenExchangeCredentialProvider) ExchangeTokenWithContext(
 		return nil, err
 	}
 
+	// Admission and Close share a lock. Once admitted, a request may finish;
+	// transport callbacks run outside this lock so Close never waits on HTTP.
+	if err := p.admitExchange(); err != nil {
+		return nil, err
+	}
 	result, err := p.tokenUtil.TokenExchangeWithParametersWithContext(
 		ctx,
 		p.config.TokenEndpoint,
@@ -143,6 +161,13 @@ func (p *IDaaSMachineTokenExchangeCredentialProvider) exchangeAuthentication(ctx
 		return *explicit, nil
 	}
 	if !custom {
+		if p.metadataOwner != nil {
+			assertion, err := p.metadataOwner.GetOidcTokenWithContext(ctx)
+			if err != nil {
+				return oauth2.ClientAuthentication{}, err
+			}
+			return oauth2.ClientAuthentication{Form: url.Values{"client_id": {p.config.ClientId}, "application_federated_credential_name": {p.config.AuthnConfiguration.ApplicationFederatedCredentialName}, "client_assertion_type": {constants.AssertionTypeIdTokenBearer}, "client_assertion": {assertion}}}, nil
+		}
 		return buildClientAuthentication(ctx, p.config, p.httpClient)
 	}
 	assertion, err := fetchCustomAssertion(ctx, p.config, p.oidcSource, p.pkcs7Source, p.sourceTimeout)
@@ -195,7 +220,23 @@ func (p *IDaaSMachineTokenExchangeCredentialProvider) WithLifecycleContext(ctx c
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	p.cancel()
+	if !p.borrowedMetadata {
+		_ = p.metadataOwner.Close()
+	}
 	p.baseCtx, p.cancel = context.WithCancel(ctx)
+	if !p.borrowedMetadata {
+		p.metadataOwner = NewDefaultMetadataSourceOwner(p.config, p.httpClient, p.baseCtx)
+	}
+	return p
+}
+
+// WithDefaultMetadataSource borrows the factory generation's source owner.
+func (p *IDaaSMachineTokenExchangeCredentialProvider) WithDefaultMetadataSource(owner *DefaultMetadataSourceOwner) *IDaaSMachineTokenExchangeCredentialProvider {
+	if !p.borrowedMetadata {
+		_ = p.metadataOwner.Close()
+	}
+	p.metadataOwner, p.borrowedMetadata = owner, true
 	return p
 }
 func (p *IDaaSMachineTokenExchangeCredentialProvider) OwnHTTPClient() *IDaaSMachineTokenExchangeCredentialProvider {
@@ -204,13 +245,33 @@ func (p *IDaaSMachineTokenExchangeCredentialProvider) OwnHTTPClient() *IDaaSMach
 }
 
 func (p *IDaaSMachineTokenExchangeCredentialProvider) Close() error {
-	if p.cancel != nil {
-		p.cancel()
-	}
-	if p.ownedHTTP {
-		if closer, ok := p.httpClient.(http.ResourceCloser); ok {
-			closer.CloseIdleConnections()
+	p.closeOnce.Do(func() {
+		p.lifecycleMu.Lock()
+		p.closed = true
+		if p.cancel != nil {
+			p.cancel()
 		}
+		p.lifecycleMu.Unlock()
+		if !p.borrowedMetadata {
+			_ = p.metadataOwner.Close()
+		}
+		if p.ownedHTTP {
+			if closer, ok := p.httpClient.(http.ResourceCloser); ok {
+				closer.CloseIdleConnections()
+			}
+		}
+	})
+	return nil
+}
+
+func (p *IDaaSMachineTokenExchangeCredentialProvider) admitExchange() error {
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
+	if p.closed {
+		return context.Canceled
+	}
+	if p.baseCtx != nil {
+		return p.baseCtx.Err()
 	}
 	return nil
 }

@@ -7,9 +7,12 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
 	sdkerrors "github.com/cloud-idaas/idaas-go-core-sdk/errors"
+	internalretry "github.com/cloud-idaas/idaas-go-core-sdk/internal/retry"
+	"github.com/cloud-idaas/idaas-go-core-sdk/retry"
 )
 
 type joinedRefreshError []error
@@ -47,6 +50,78 @@ func TestBackoffDiagnosticRetainsOnlySafeSDKFields(t *testing.T) {
 				t.Fatalf("unexpected retained diagnostics: %v", got)
 			}
 		})
+	}
+}
+
+type hintedRefreshError struct {
+	metadata retry.Metadata
+	cause    error
+}
+
+func (e *hintedRefreshError) Error() string                 { return "private server detail" }
+func (e *hintedRefreshError) RetryMetadata() retry.Metadata { return e.metadata }
+func (e *hintedRefreshError) Unwrap() error                 { return e.cause }
+
+func TestBackoffDiagnosticRetainsHintsAcrossTruncation_GR16(t *testing.T) {
+	m := internalretry.Parse(503, map[string][]string{"Retry-After": {"120"}}, time.Now(), 0)
+	var deep error = sdkerrors.WithRetryMetadata(sdkerrors.NewHttpError("HTTP", "private server detail", 503, nil), m)
+	for i := 0; i < 16; i++ {
+		deep = sdkerrors.NewCacheError("Cache", "private server detail", deep)
+	}
+	for _, input := range []error{
+		deep,
+		&hintedRefreshError{m, sdkerrors.NewUnexpectedError("private server detail", sdkerrors.NewCacheError("Cache", "private server detail", nil))},
+		&hintedRefreshError{m, nil},
+		&hintedRefreshError{m, context.DeadlineExceeded},
+		&hintedRefreshError{m, joinedRefreshError{sdkerrors.NewCacheError("Cache", "private server detail", nil), context.DeadlineExceeded}},
+	} {
+		snapshot := snapshotBackoffDiagnostic(input)
+		first, second := snapshot(), snapshot()
+		if retry.FromError(first) != m || retry.FromError(second) != m || (reflect.TypeOf(first).Comparable() && first == second) {
+			t.Fatal("persistent snapshot lost hints or shared mutable error")
+		}
+		if strings.Contains(fmt.Sprintf("%v %+v %#v", first, first, first), "private server detail") {
+			t.Fatal("snapshot retained private diagnostics")
+		}
+		err := first
+		for nodes := 0; err != nil; nodes++ {
+			if nodes >= 16 {
+				t.Fatal("diagnostic leaf exceeded snapshot budget")
+			}
+			err = errors.Unwrap(err)
+		}
+	}
+}
+
+func TestBackoffDiagnosticBoundsCompleteBranchTree_GR16(t *testing.T) {
+	m := internalretry.Parse(503, map[string][]string{"Retry-After": {"120"}}, time.Now(), 0)
+	branches := make(joinedRefreshError, 13)
+	for i := range branches {
+		branches[i] = sdkerrors.NewCacheError("Cache", "private server detail", context.DeadlineExceeded)
+	}
+	snapshot := snapshotBackoffDiagnostic(&hintedRefreshError{m, branches})
+	got := snapshot()
+	if retry.FromError(got) != m || !errors.Is(got, context.DeadlineExceeded) {
+		t.Fatal("branch snapshot lost deadline or timeout classification")
+	}
+	var count func(error) int
+	count = func(err error) int {
+		if err == nil {
+			return 0
+		}
+		n := 1
+		switch e := err.(type) {
+		case interface{ Unwrap() []error }:
+			for _, child := range e.Unwrap() {
+				n += count(child)
+			}
+		case interface{ Unwrap() error }:
+			n += count(e.Unwrap())
+		}
+		return n
+	}
+	if nodes := count(got); nodes > 16 {
+		t.Fatalf("branched snapshot exceeded total node budget: %d", nodes)
 	}
 }
 

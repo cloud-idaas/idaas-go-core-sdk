@@ -8,39 +8,43 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
 	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
+	internalretry "github.com/cloud-idaas/idaas-go-core-sdk/internal/retry"
 	"github.com/cloud-idaas/idaas-go-core-sdk/internal/tokenrefresh"
 	"github.com/cloud-idaas/idaas-go-core-sdk/logger"
+	"github.com/cloud-idaas/idaas-go-core-sdk/retry"
 )
 
 // CachedResultSupplier 缓存结果供应商。关键并发约束：
 // refreshFunc 必须锁外执行；singleflight 合并并发刷新；异步预取去重；
 // generation counter 防 Invalidate() 后异步刷新覆盖已失效状态（同步/异步回填均校验，
-// 提取为共用 commitRefresh）；所有取时点走注入的 Clock 以支持确定性测试。
+// 提取为共用 commitRefresh）。Clock 控制凭据期限，失败冷却使用独立单调钟。
 type CachedResultSupplier[T any] struct {
-	mu             sync.RWMutex
-	cachedResult   *RefreshResult[T]
-	ongoingRefresh *inflightCall[T]
-	generation     uint64
-	refreshFunc    func(context.Context) (*RefreshResult[T], error)
-	staleBehavior  enums.StaleValueBehavior
-	tokenPolicy    bool
-	failureMode    enums.FailureMode
-	clock          Clock
+	mu              sync.RWMutex
+	cachedResult    *RefreshResult[T]
+	ongoingRefresh  *inflightCall[T]
+	generation      uint64
+	successRevision uint64 // 仅成功提交推进；迟到请求和预取回调复查所观察的提交
+	monotonicNow    func() time.Duration
+	retryRandom     func() float64 // 同轮分别采样独立 u/v；生产复用包内已播种随机源
+	retryAt         time.Duration  // 进程单调钟绝对截止值，不受 WithClock 影响
+	refreshFunc     func(context.Context) (*RefreshResult[T], error)
+	staleBehavior   enums.StaleValueBehavior
+	tokenPolicy     bool
+	failureMode     enums.FailureMode
+	clock           Clock
 	// baseCtx 控制共享刷新生命周期；factory Reset 时取消。
 	// 刷新从该上下文派生超时，nil 时使用 context.Background()。
 	baseCtx             context.Context
 	refreshLockWait     time.Duration // 等待共享刷新的软上限；Token STRICT 超时报错，LENIENT 仅可回退未过期值
 	asyncRefreshTimeout time.Duration // 刷新 worker 整体预算；Core 按凭证源与串行 HTTP 请求的完整预算配置
-	staleRetryBackoff   time.Duration // 刷新失败后的退避窗口；Token 策略按 failureMode 决定报错或返回未过期值
 	lastRefreshFailure  time.Time     // 最近一次刷新失败的时刻；成功后清零
-	lastRefreshErr      error         // 最近一次刷新失败的原因；成功后清零
 	keepBackoffDetails  bool
 	lastBackoffDetails  backoffDiagnostic
-	consecutiveFailures int              // 连续刷新失败次数；用于降级事件判定，成功后清零
-	degraded            bool             // Token 缓存已实际回退到仍有效的凭据
-	rejectedRefresh     error            // An authoritative denial invalidated the cached token.
-	prefetchStrategy    PrefetchStrategy // 可选预取策略 (接通 cache/strategy)
-	scope               string           // 绑定的 scope，在 RefreshEvent 中携带
+	consecutiveFailures int               // 连续刷新失败次数；用于降级事件判定，成功后清零
+	degraded            bool              // Token 缓存已实际回退到仍有效的凭据
+	rejectedRefresh     backoffDiagnostic // An authoritative denial invalidated the cached token; retain only a safe snapshot.
+	prefetchStrategy    PrefetchStrategy  // 可选预取策略 (接通 cache/strategy)
+	scope               string            // 绑定的 scope，在 RefreshEvent 中携带
 }
 
 type RefreshEventKind string
@@ -128,10 +132,6 @@ const defaultRefreshLockWait = 5 * time.Second
 // 这里取二者之和，避免合法的慢请求被提前截断；同时兜住不受 HTTP 超时约束的调用（如元数据服务）。
 const defaultAsyncRefreshTimeout = 2 * time.Minute
 
-// defaultStaleRetryBackoff stale/过期阶段刷新失败后的退避窗口。
-// IdP 故障期间每个窗口最多同步打一次 IdP，其余请求直接拿旧值，避免放大故障。
-const defaultStaleRetryBackoff = 10 * time.Second
-
 // PrefetchStrategy 预取策略接口 (接通 cache/strategy)。
 //
 // 与 cache/strategy.PrefetchStrategy 签名一致（结构化类型自动满足），
@@ -157,11 +157,12 @@ func NewCachedResultSupplier[T any](
 		clock:               nil, // nil → now() 回退到 GetClock()，与 RefreshResult 使用同一时钟源
 		refreshLockWait:     defaultRefreshLockWait,
 		asyncRefreshTimeout: defaultAsyncRefreshTimeout,
-		staleRetryBackoff:   defaultStaleRetryBackoff,
+		monotonicNow:        internalretry.MonotonicNow,
+		retryRandom:         randomUnit,
 	}
 }
 
-// WithClock 注入 Clock (接通)。
+// WithClock 注入凭据期限钟；不会推进独立单调钟上的失败冷却。
 func (s *CachedResultSupplier[T]) WithClock(c Clock) *CachedResultSupplier[T] {
 	if c != nil {
 		// 写 s.clock 必须与 now()/读侧同步,避免运行期重配时钟时的 data race。
@@ -293,48 +294,77 @@ func (s *CachedResultSupplier[T]) GetWithContextAndCause(ctx context.Context) (*
 }
 
 func (s *CachedResultSupplier[T]) getWithContext(ctx context.Context, includeCause bool) (*RefreshResult[T], error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
-	tokenPolicy := s.tokenPolicy
+	gen, tokenPolicy := s.generation, s.tokenPolicy
 	s.mu.RUnlock()
 	if tokenPolicy {
 		return s.getToken(ctx, includeCause)
 	}
+	result, err := s.getGeneric(ctx, includeCause)
+	if err != nil || result == nil {
+		return result, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.baseCtx != nil && s.baseCtx.Err() != nil {
+		return nil, s.baseCtx.Err()
+	}
+	if gen != s.generation {
+		return nil, ErrRefreshInvalidated
+	}
+	if s.nowLocked().Before(result.ExpiresAt) {
+		return result, nil
+	}
+	if s.staleBehavior == enums.StaleValueBehaviorBlock {
+		return nil, staleCredentialReturnedError(s.lastRefreshErrorLocked(), includeCause)
+	}
+	return result, staleCredentialReturnedError(s.lastRefreshErrorLocked(), includeCause)
+}
+
+func (s *CachedResultSupplier[T]) getGeneric(ctx context.Context, includeCause bool) (*RefreshResult[T], error) {
 	// 读路径只读 s.cachedResult，不写，用 RLock 避免热路径读串行化。
 	s.mu.RLock()
 	cached := s.cachedResult
+	gen, revision := s.generation, s.successRevision
 	s.mu.RUnlock()
 
 	// 没有缓存 → 同步刷新
 	if cached == nil {
-		return s.doRefresh(ctx)
+		return s.doRefreshFor(ctx, gen, revision, includeCause)
 	}
 
 	now := s.now()
 
 	// 已过期
-	if now.After(cached.ExpiresAt) {
+	if !now.Before(cached.ExpiresAt) {
 		switch s.staleBehavior {
 		case enums.StaleValueBehaviorBlock:
 			// 退避窗口内不重试,防 IdP 雪崩;BLOCK 硬保证"不返回过期值"
 			// 仍成立(返回 ErrRefreshInBackoff 而非旧值)。窗口外才同步刷新。
 			// commitRefresh 不区分 staleBehavior 设 lastRefreshFailure,
 			// 故 BLOCK 首次 doRefresh 失败即进退避,后续 BLOCK 调用立即命中本分支。
-			if err := s.backoffError(now, includeCause); err != nil {
+			if err := s.backoffError(includeCause); err != nil {
 				return nil, err
 			}
-			return s.doRefresh(ctx)
+			return s.doRefreshFor(ctx, gen, revision, includeCause)
 		case enums.StaleValueBehaviorAllow:
 			// 已过期的值返回时带错误信号，不是 nil
 			// 退避窗口内不重试后台刷新，避免对故障 IdP 逐请求放大。
-			if !s.inStaleBackoff(now) {
-				s.triggerAsyncRefresh()
+			if !s.inStaleBackoff() {
+				s.triggerAsyncRefreshFor(gen, revision)
 			}
 			return cached, staleCredentialReturnedError(s.lastRefreshError(), includeCause)
 		case enums.StaleValueBehaviorRefresh:
-			if s.inStaleBackoff(now) {
+			if s.inStaleBackoff() {
 				return cached, staleCredentialReturnedError(s.lastRefreshError(), includeCause)
 			}
-			newResult, err := s.doRefresh(ctx)
+			newResult, err := s.doRefreshFor(ctx, gen, revision, includeCause)
 			if err == nil && newResult != nil {
 				return newResult, nil
 			}
@@ -348,7 +378,7 @@ func (s *CachedResultSupplier[T]) getWithContext(ctx context.Context, includeCau
 	}
 
 	// 进入 stale 阶段（StaleTime < now < ExpiresAt）
-	if now.After(cached.StaleTime) {
+	if !now.Before(cached.StaleTime) {
 		switch s.staleBehavior {
 		case enums.StaleValueBehaviorBlock:
 			// stale 窗口内 Block 不触发同步刷新，break 落入下方预取检查
@@ -357,16 +387,16 @@ func (s *CachedResultSupplier[T]) getWithContext(ctx context.Context, includeCau
 		case enums.StaleValueBehaviorAllow:
 			// stale 但未过期：返回旧值不带错误，触发异步刷新
 			// 退避窗口内不重试后台刷新。
-			if !s.inStaleBackoff(now) {
-				s.triggerAsyncRefresh()
+			if !s.inStaleBackoff() {
+				s.triggerAsyncRefreshFor(gen, revision)
 			}
 			return cached, nil
 		case enums.StaleValueBehaviorRefresh:
 			// 上次刷新失败后的退避窗口内直接返回旧值，不再逐请求同步打 IdP。
-			if s.inStaleBackoff(now) {
+			if s.inStaleBackoff() {
 				return cached, nil
 			}
-			newResult, err := s.doRefresh(ctx)
+			newResult, err := s.doRefreshFor(ctx, gen, revision, includeCause)
 			if err == nil && newResult != nil {
 				return newResult, nil
 			}
@@ -379,10 +409,10 @@ func (s *CachedResultSupplier[T]) getWithContext(ctx context.Context, includeCau
 	}
 
 	// 到达预取时间点 → 异步预取
-	if now.After(cached.PrefetchTime) {
+	if !now.Before(cached.PrefetchTime) {
 		// 退避窗口内不重试后台预取刷新。
-		if !s.inStaleBackoff(now) {
-			s.triggerAsyncRefresh()
+		if !s.inStaleBackoff() {
+			s.triggerAsyncRefreshFor(gen, revision)
 		}
 	}
 
@@ -390,30 +420,29 @@ func (s *CachedResultSupplier[T]) getWithContext(ctx context.Context, includeCau
 }
 
 // inStaleBackoff 判断是否仍处于上次刷新失败后的退避窗口内。
-func (s *CachedResultSupplier[T]) inStaleBackoff(now time.Time) bool {
+func (s *CachedResultSupplier[T]) inStaleBackoff() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.inStaleBackoffLocked(now)
+	return s.inStaleBackoffLocked()
 }
 
-func (s *CachedResultSupplier[T]) inStaleBackoffLocked(now time.Time) bool {
-	return !s.lastRefreshFailure.IsZero() && now.Sub(s.lastRefreshFailure) < s.staleRetryBackoff
+func (s *CachedResultSupplier[T]) inStaleBackoffLocked() bool {
+	return s.consecutiveFailures > 0 && s.monotonicNow() < s.retryAt
 }
 
-func (s *CachedResultSupplier[T]) backoffError(now time.Time, includeCause bool) error {
+func (s *CachedResultSupplier[T]) backoffError(includeCause bool) error {
 	s.mu.RLock()
-	if !s.inStaleBackoffLocked(now) {
-		s.mu.RUnlock()
+	defer s.mu.RUnlock()
+	return s.backoffErrorLocked(includeCause)
+}
+
+func (s *CachedResultSupplier[T]) backoffErrorLocked(includeCause bool) error {
+	if !s.inStaleBackoffLocked() {
 		return nil
 	}
 	var cause error
-	if includeCause {
-		cause = s.lastRefreshErr
-	}
-	details := s.lastBackoffDetails
-	s.mu.RUnlock()
-	if cause == nil && details != nil {
-		cause = details()
+	if includeCause || s.keepBackoffDetails {
+		cause = s.lastRefreshErrorLocked()
 	}
 	if cause == nil {
 		return ErrRefreshInBackoff
@@ -423,9 +452,16 @@ func (s *CachedResultSupplier[T]) backoffError(now time.Time, includeCause bool)
 
 func (s *CachedResultSupplier[T]) lastRefreshError() error {
 	s.mu.RLock()
-	err := s.lastRefreshErr
+	err := s.lastRefreshErrorLocked()
 	s.mu.RUnlock()
 	return err
+}
+
+func (s *CachedResultSupplier[T]) lastRefreshErrorLocked() error {
+	if s.lastBackoffDetails != nil {
+		return s.lastBackoffDetails()
+	}
+	return nil
 }
 
 func staleCredentialReturnedError(cause error, includeCause bool) error {
@@ -461,28 +497,48 @@ func logStaleFallback(err error, phase string) {
 // leader 的刷新 worker 在独立 goroutine 中执行(detached from 调用方 ctx),
 // refresh 操作 ctx = WithTimeout(baseCtx, asyncTimeout):单个调用方 ctx 取消
 // 不取消所有 waiter 共享的刷新,但 baseCtx(宿主级) 可取消在飞 worker。
-func (s *CachedResultSupplier[T]) doRefresh(ctx context.Context) (*RefreshResult[T], error) {
+func (s *CachedResultSupplier[T]) doRefreshFor(ctx context.Context, generation, revision uint64, includeCause bool) (*RefreshResult[T], error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
+	if s.baseCtx != nil && s.baseCtx.Err() != nil {
+		err := s.baseCtx.Err()
+		s.mu.Unlock()
+		return nil, err
+	}
+	if generation != s.generation {
+		s.mu.Unlock()
+		return nil, ErrRefreshInvalidated
+	}
+	// Reuse only a result that satisfies this entry's delivery policy. A newly
+	// committed but already stale token still requires a synchronous refresh.
+	if cached := s.cachedResult; cached != nil {
+		now := s.nowLocked()
+		valid := now.Before(cached.ExpiresAt)
+		if s.tokenPolicy || s.staleBehavior == enums.StaleValueBehaviorRefresh {
+			valid = valid && now.Before(cached.StaleTime)
+		}
+		if valid && (revision != s.successRevision || s.tokenPolicy) {
+			s.mu.Unlock()
+			return cached, nil
+		}
+	}
 	if call := s.ongoingRefresh; call != nil {
 		s.mu.Unlock()
 		return s.waitInflight(ctx, call)
 	}
-	if s.rejectedRefresh != nil && s.nowLocked().Sub(s.lastRefreshFailure) < s.staleRetryBackoff {
-		err := s.rejectedRefresh
+	if err := s.backoffErrorLocked(includeCause); err != nil {
+		if s.rejectedRefresh != nil {
+			err = s.rejectedRefresh()
+		}
 		s.mu.Unlock()
 		return nil, err
 	}
 
-	// A caller may have observed the old cache just before another worker
-	// committed. Recheck under the same lock that owns the singleflight slot.
-	if s.tokenPolicy && s.cachedResult != nil && s.nowLocked().Before(s.cachedResult.StaleTime) {
-		result := s.cachedResult
-		s.mu.Unlock()
-		return result, nil
-	}
 	call := &inflightCall[T]{done: make(chan struct{})}
 	s.ongoingRefresh = call
 	myGeneration := s.generation
@@ -492,24 +548,8 @@ func (s *CachedResultSupplier[T]) doRefresh(ctx context.Context) (*RefreshResult
 	baseCtx := s.baseCtx
 	s.mu.Unlock()
 
-	// leader 入口短路:调用方 ctx 已取消则不发起刷新(不消耗 IdP 配额、不登记 in-flight)。
-	if err := ctx.Err(); err != nil {
-		// 须清掉刚登记的 in-flight 槽,否则后续请求都走 waiter 路径死等一个永不完成的 call。
-		cancelErr := errors.NewCacheError(
-			constants.ClientRequestCanceled,
-			"credential request canceled by caller",
-			err, // ctx.Err() 经 CacheError.Unwrap 透传
-		)
-		// 持锁清槽并写 call.err,与 commitRefresh 同款:
-		// unlock(423) 与此处 ctx 检查之间的窗口内,若有并发 waiter 进入 waitInflight,
-		// 须保证 waiter 经 <-call.done 读到 (nil, cancelErr) 而非 (nil,nil)——
-		// 否则 abstract_refreshed_provider.go:70 的 result.Value 将 nil deref,
-		// panic 经同步调用栈逃逸宿主(worker 的顶层 recover 不覆盖此路径)。
-		s.clearOngoingIfMatch(call, cancelErr)
-		call.closeDone()
-		return nil, cancelErr
-	}
-
+	// Once published, the shared flight belongs to the supplier lifecycle.
+	// A leader cancelling its own wait cannot remove work visible to waiters.
 	// leader 启动 worker;worker 用 detached refresh ctx(baseCtx 派生),不被调用方 ctx 取消。
 	go func() {
 		// worker 的错误已经通过 call 提交给 waiter 并在内部落日志;
@@ -529,24 +569,6 @@ func (s *CachedResultSupplier[T]) doRefresh(ctx context.Context) (*RefreshResult
 			ctx.Err(),
 		)
 	}
-}
-
-// clearOngoingIfMatch 在 ongoingRefresh==call 时清槽(对齐 commitRefresh 的
-// "只清自己 in-flight 槽"逻辑,避免误清新 call 的槽位),并持锁写入 call.err。
-//
-// leader-abandon 路径(调用方 ctx 已取消,见 doRefresh) 调用本方法:
-// unlock(doRefresh) 与 ctx 检查之间的窗口内,若有并发 waiter 进入
-// waitInflight,须保证 waiter 经 <-call.done 读到 (nil, cancelErr) 而非 (nil,nil),
-// 否则 abstract_refreshed_provider.go:70 的 result.Value 将 nil deref,
-// panic 经同步调用栈逃逸宿主(worker 的顶层 recover 不覆盖此路径)。
-// 与 commitRefresh 持锁写 call.err 同款。
-func (s *CachedResultSupplier[T]) clearOngoingIfMatch(call *inflightCall[T], cancelErr error) {
-	s.mu.Lock()
-	if s.ongoingRefresh == call {
-		s.ongoingRefresh = nil
-	}
-	call.err = cancelErr
-	s.mu.Unlock()
 }
 
 // runRefreshAndCommit 是 leader 同步刷新与 async 刷新共用的 worker 体。
@@ -603,11 +625,16 @@ func (s *CachedResultSupplier[T]) runRefreshAndCommit(
 	refreshCtx, cancel := context.WithTimeout(baseCtx, asyncTimeout)
 	defer cancel()
 	result, err := s.safeRefresh(refreshCtx)
-	s.mu.RLock()
-	tokenPolicy := s.tokenPolicy
-	s.mu.RUnlock()
-	if _, rejected := err.(tokenrefresh.Rejection); tokenPolicy && refreshCtx.Err() != nil && !rejected {
-		result, err = nil, refreshCtx.Err()
+	if _, rejected := err.(tokenrefresh.Rejection); refreshCtx.Err() != nil && !rejected {
+		// A visible HTTP response may already have fixed an absolute server
+		// deadline before reading its body exceeded this worker's budget.
+		metadata := retry.FromError(err)
+		err = refreshCtx.Err()
+		if metadata != (retry.Metadata{}) {
+			err = errors.WithRetryMetadata(errors.NewHttpError(constants.ReadTimeOut,
+				"credential refresh exceeded its worker budget", metadata.HTTPStatus(), err), metadata)
+		}
+		result = nil
 	}
 	s.commitRefresh(result, err, myGeneration, call)
 	// 返回 commitRefresh 覆盖后的 call.err(generation 不匹配时被覆盖为
@@ -648,7 +675,7 @@ func (s *CachedResultSupplier[T]) waitInflight(ctx context.Context, call *inflig
 			// only after checking the credential's delivery deadline.
 			return nil, ErrRefreshWaitTimeout
 		}
-		if cached != nil && !s.now().After(cached.ExpiresAt) {
+		if cached != nil && s.now().Before(cached.ExpiresAt) {
 			return cached, nil
 		}
 	}
@@ -694,6 +721,13 @@ func (s *CachedResultSupplier[T]) safeRefresh(ctx context.Context) (result *Refr
 // 如果注入了 PrefetchStrategy，委托给策略执行；
 // 否则回退到内置 goroutine 限流刷新。
 func (s *CachedResultSupplier[T]) triggerAsyncRefresh() {
+	s.mu.RLock()
+	gen, revision := s.generation, s.successRevision
+	s.mu.RUnlock()
+	s.triggerAsyncRefreshFor(gen, revision)
+}
+
+func (s *CachedResultSupplier[T]) triggerAsyncRefreshFor(generation, revision uint64) {
 	// 读 prefetchStrategy 必须与 Close 的写同步,避免 data race。
 	// 取快照后在锁外调用 Prefetch,不持锁执行外部代码(策略可能 wg.Wait 阻塞,
 	// 持锁等待会与读路径 RLock 互斥,拖慢热路径)。
@@ -702,13 +736,13 @@ func (s *CachedResultSupplier[T]) triggerAsyncRefresh() {
 	s.mu.RUnlock()
 	if ps != nil {
 		ps.Prefetch(func() {
-			s.doAsyncRefresh()
+			s.prefetchRefreshFor(generation, revision, false)
 		})
 		return
 	}
 
 	// 内置异步刷新（无策略注入时的默认行为）
-	s.doAsyncRefresh()
+	s.doAsyncRefreshFor(generation, revision)
 }
 
 // doAsyncRefresh 执行实际的异步刷新逻辑（singleflight + generation 校验）。
@@ -718,12 +752,24 @@ func (s *CachedResultSupplier[T]) triggerAsyncRefresh() {
 // 异步失败日志仅在此(async 路径)记一次,worker 自身不重复记;日志 ctx 用
 // logger.WithoutCancel(baseCtx)——refresh ctx 取消后日志仍须落盘。
 func (s *CachedResultSupplier[T]) doAsyncRefresh() {
+	s.mu.RLock()
+	gen, revision := s.generation, s.successRevision
+	s.mu.RUnlock()
+	s.doAsyncRefreshFor(gen, revision)
+}
+
+func (s *CachedResultSupplier[T]) doAsyncRefreshFor(generation, revision uint64) {
+	s.prefetchRefreshFor(generation, revision, true)
+}
+
+// The strategy owns scheduling when configured; the built-in path detaches.
+func (s *CachedResultSupplier[T]) prefetchRefreshFor(generation, revision uint64, asynchronous bool) {
 	s.mu.Lock()
-	if s.ongoingRefresh != nil || s.rejectedRefresh != nil {
+	if generation != s.generation || revision != s.successRevision || s.ongoingRefresh != nil || s.rejectedRefresh != nil || s.inStaleBackoffLocked() || (s.baseCtx != nil && s.baseCtx.Err() != nil) {
 		s.mu.Unlock()
 		return
 	}
-	if s.tokenPolicy && s.cachedResult != nil && s.nowLocked().Before(s.cachedResult.PrefetchTime) {
+	if s.cachedResult != nil && s.nowLocked().Before(s.cachedResult.PrefetchTime) {
 		s.mu.Unlock()
 		return
 	}
@@ -736,7 +782,7 @@ func (s *CachedResultSupplier[T]) doAsyncRefresh() {
 	baseCtx := s.baseCtx
 	s.mu.Unlock()
 
-	go func() {
+	refresh := func() {
 		err := s.runRefreshAndCommit(asyncTimeout, myGeneration, call, baseCtx)
 		// 后台刷新的错误没有调用方接收,在此记录一次,消除可观测性盲区。
 		// 同步路径的错误已返回给调用方,不在这里重复记录。
@@ -748,7 +794,12 @@ func (s *CachedResultSupplier[T]) doAsyncRefresh() {
 				"background credential refresh failed",
 				append(fields, refreshFailureFields(err)...)...)
 		}
-	}()
+	}
+	if asynchronous {
+		go refresh()
+	} else {
+		refresh()
+	}
 }
 
 // commitRefresh 统一回填函数。
@@ -770,10 +821,17 @@ func (s *CachedResultSupplier[T]) commitRefresh(
 ) {
 	var events []RefreshEvent
 	var details backoffDiagnostic
-	s.mu.RLock()
-	keepBackoffDetails := s.keepBackoffDetails
-	s.mu.RUnlock()
-	if err != nil && keepBackoffDetails {
+	metadata := retry.FromError(err)
+	switch err.(type) {
+	case tokenrefresh.Rejection, *errors.ConfigError:
+		metadata = retry.Metadata{}
+	}
+	switch metadata.HTTPStatus() {
+	case 408, 429, 500, 502, 503, 504:
+	default:
+		metadata = retry.Metadata{}
+	}
+	if err != nil {
 		if rejected, ok := err.(tokenrefresh.Rejection); ok {
 			details = snapshotBackoffDiagnostic(rejected.Cause)
 		} else {
@@ -787,12 +845,18 @@ func (s *CachedResultSupplier[T]) commitRefresh(
 		defer s.mu.Unlock()
 		// 读取 scope 用于事件携带,在锁内读取避免与 WithScope 写竞态。
 		evScope := s.scope
-		if s.generation == myGeneration {
+		if s.generation == myGeneration && (s.baseCtx == nil || s.baseCtx.Err() == nil) {
+			if err == nil && result != nil && !s.nowLocked().Before(result.ExpiresAt) {
+				result = nil
+				err = errors.NewCacheError(constants.InvalidExpiresAt, "credential refresh returned an expired result", nil)
+				details = snapshotBackoffDiagnostic(err)
+			}
 			if err == nil && result != nil {
 				s.cachedResult = result
+				s.successRevision++
+				s.retryAt = 0
 				s.rejectedRefresh = nil
 				s.lastRefreshFailure = time.Time{}
-				s.lastRefreshErr = nil
 				s.lastBackoffDetails = nil
 				wasDegraded := s.consecutiveFailures > 0
 				if s.tokenPolicy {
@@ -808,13 +872,20 @@ func (s *CachedResultSupplier[T]) commitRefresh(
 				if rejected, ok := err.(tokenrefresh.Rejection); ok {
 					err = rejected.Cause
 					s.cachedResult = nil
-					s.rejectedRefresh = err
+					s.rejectedRefresh = details
+					if s.rejectedRefresh == nil {
+						s.rejectedRefresh = func() error {
+							return errors.NewCacheError(constants.OAuth2Failed, "credential refresh was rejected", nil)
+						}
+					}
 				}
 				s.lastRefreshFailure = s.nowLocked()
-				s.lastRefreshErr = err
 				s.lastBackoffDetails = details
 				wasDegraded := s.consecutiveFailures > 0
-				s.consecutiveFailures++
+				if s.consecutiveFailures < 4 {
+					s.consecutiveFailures++
+				}
+				s.retryAt = internalretry.NextRetryAt(uint32(s.consecutiveFailures), s.monotonicNow(), metadata, s.retryRandom(), s.retryRandom())
 				cf := s.consecutiveFailures
 				events = append(events, RefreshEvent{Kind: RefreshEventRefreshFailed, Err: err, ConsecutiveFailures: cf, Scope: evScope})
 				if !s.tokenPolicy && !wasDegraded {
@@ -825,6 +896,9 @@ func (s *CachedResultSupplier[T]) commitRefresh(
 			// generation 不匹配:丢弃结果,告知 waiter 刷新已失效应重试。
 			result = nil
 			err = ErrRefreshInvalidated
+			if s.generation == myGeneration && s.baseCtx != nil && s.baseCtx.Err() != nil {
+				err = s.baseCtx.Err()
+			}
 		}
 		// 只清掉"自己"的 in-flight 槽,避免旧 call 的 commit 把新 call 占用的槽误清成 nil。
 		if s.ongoingRefresh == call {
@@ -858,8 +932,8 @@ func (s *CachedResultSupplier[T]) Invalidate() {
 	s.rejectedRefresh = nil
 	s.ongoingRefresh = nil
 	s.generation++
+	s.retryAt = 0
 	s.lastRefreshFailure = time.Time{}
-	s.lastRefreshErr = nil
 	s.lastBackoffDetails = nil
 	s.consecutiveFailures = 0
 	s.degraded = false
@@ -876,12 +950,6 @@ var ErrStaleCredentialReturned = errors.NewCacheError(
 )
 
 // ErrRefreshInBackoff 退避窗口内的刷新被短路返回错误。
-//
-// 触发点:GetWithContext 的 BLOCK expired 分支检测到 inStaleBackoff(上次刷新
-// 失败后 10s 退避窗未过)时返回。BLOCK 硬保证"不返回过期值"仍成立(返回错误
-// 而非旧值);fast-fail 让调用方立即拿到错误自决重试,而非逐请求阻塞打 IdP
-// 致雪崩。调用方可 errors.Is(err, ErrRefreshInBackoff) 区分"退避中稍后重试"
-// 与"硬刷新失败",便于侧的重试策略。退避窗固定 10s(复用 inStaleBackoff)。
 var ErrRefreshInBackoff = errors.NewCacheError(
 	constants.CachedRefreshInBackoff,
 	"credential refresh is in backoff window after recent failure; retry later",
@@ -958,7 +1026,7 @@ func (s *CachedResultSupplier[T]) tokenDelivery(result *RefreshResult[T], err er
 		return nil, ErrNilRefreshResult
 	}
 	if s.rejectedRefresh != nil {
-		return nil, s.rejectedRefresh
+		return nil, s.rejectedRefresh()
 	}
 	if s.cachedResult == nil {
 		return nil, ErrRefreshInvalidated
@@ -968,7 +1036,7 @@ func (s *CachedResultSupplier[T]) tokenDelivery(result *RefreshResult[T], err er
 		result, fallback = s.cachedResult, false
 	}
 	if !s.nowLocked().Before(result.ExpiresAt) {
-		return nil, staleCredentialReturnedError(s.lastRefreshErr, includeCause)
+		return nil, staleCredentialReturnedError(s.lastRefreshErrorLocked(), includeCause)
 	}
 	// A failed prefetch does not itself imply fallback: a subsequent successful
 	// delivery of the old token does. A waiter timeout can precede worker failure.
@@ -992,28 +1060,25 @@ func (s *CachedResultSupplier[T]) getToken(ctx context.Context, includeCause boo
 	}
 	s.mu.RLock()
 	cached, mode, baseCtx := s.cachedResult, s.failureMode, s.baseCtx
+	gen, revision := s.generation, s.successRevision
 	s.mu.RUnlock()
 	if baseCtx != nil && baseCtx.Err() != nil {
 		return nil, baseCtx.Err()
 	}
 	now := s.now()
 	if cached == nil {
-		result, err := s.doRefresh(ctx)
+		result, err := s.doRefreshFor(ctx, gen, revision, includeCause)
 		return s.tokenDelivery(result, err, false, includeCause)
 	}
 	if !now.Before(cached.StaleTime) {
-		var result *RefreshResult[T]
-		err := s.backoffError(now, includeCause)
-		if err == nil {
-			result, err = s.doRefresh(ctx)
-		}
+		result, err := s.doRefreshFor(ctx, gen, revision, includeCause)
 		if err != nil && mode == enums.FailureModeLenient && ctx.Err() == nil && s.now().Before(cached.ExpiresAt) {
 			return s.tokenDelivery(cached, nil, true, includeCause)
 		}
 		return s.tokenDelivery(result, err, false, includeCause)
 	}
-	if !now.Before(cached.PrefetchTime) && !s.inStaleBackoff(now) {
-		s.triggerAsyncRefresh()
+	if !now.Before(cached.PrefetchTime) && !s.inStaleBackoff() {
+		s.triggerAsyncRefreshFor(gen, revision)
 	}
 	return s.tokenDelivery(cached, nil, false, includeCause)
 }

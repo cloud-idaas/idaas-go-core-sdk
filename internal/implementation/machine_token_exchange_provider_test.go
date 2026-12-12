@@ -3,6 +3,7 @@ package implementation
 import (
 	"context"
 	"encoding/json"
+	"sync/atomic"
 	"testing"
 
 	"github.com/cloud-idaas/idaas-go-core-sdk/config"
@@ -13,6 +14,47 @@ import (
 	idaaserrors "github.com/cloud-idaas/idaas-go-core-sdk/errors"
 	"github.com/cloud-idaas/idaas-go-core-sdk/provider"
 )
+
+type exchangeBarrierSource struct{ entered, release chan struct{} }
+
+func (s *exchangeBarrierSource) GetOidcToken() (string, error) {
+	return s.GetOidcTokenWithContext(context.Background())
+}
+
+func (s *exchangeBarrierSource) GetOidcTokenWithContext(context.Context) (string, error) {
+	close(s.entered)
+	<-s.release
+	return "synthetic-assertion", nil
+}
+
+func TestExchangeCloseRevokesAdmissionBeforeTokenEndpoint_GR13(t *testing.T) {
+	cfg := newExchangeTestConfig(t)
+	cfg.AuthnConfiguration.AuthnMethod = enums.TokenAuthnMethodOidc
+	var calls int64
+	client := &mockHttpClientForImpl{executeFn: func(*domain.HttpRequest) (*domain.HttpResponse, error) {
+		atomic.AddInt64(&calls, 1)
+		return &domain.HttpResponse{StatusCode: 200, Body: makeTokenResponseBody(testTokenValue)}, nil
+	}}
+	p := NewIDaaSMachineTokenExchangeCredentialProvider(cfg, "", client)
+	// Suppress cancellation delivery to isolate the synchronous admission gate.
+	// This models the host-to-request bridge goroutine not yet being scheduled.
+	actualCancel := p.cancel
+	defer actualCancel()
+	p.cancel = func() {}
+	source := &exchangeBarrierSource{entered: make(chan struct{}), release: make(chan struct{})}
+	p.WithCredentialSources(source, nil, 0)
+	result := make(chan error, 1)
+	go func() {
+		_, err := p.ExchangeToken(provider.TokenExchangeRequest{SubjectToken: "subject"})
+		result <- err
+	}()
+	<-source.entered
+	_ = p.Close()
+	close(source.release)
+	if err := <-result; err != context.Canceled || atomic.LoadInt64(&calls) != 0 {
+		t.Fatalf("closed provider admitted a new token request: err=%v calls=%d", err, calls)
+	}
+}
 
 // newExchangeTestConfig 返回 client_secret_post 配置，secret 来自环境变量 X。
 func newExchangeTestConfig(t *testing.T) *config.IDaaSClientConfig {

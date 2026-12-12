@@ -10,8 +10,7 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
 )
 
-// TestBoundary_GetWithContext_ExpiresAtExactBoundary 验证 now == ExpiresAt 时不算过期。
-// time.After(ExpiresAt) 返回 false，所以缓存值应被返回，不触发同步刷新。
+// TestBoundary_GetWithContext_ExpiresAtExactBoundary verifies equality is expired.
 func TestBoundary_GetWithContext_ExpiresAtExactBoundary(t *testing.T) {
 	mock := NewMockClock(time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC))
 
@@ -34,15 +33,15 @@ func TestBoundary_GetWithContext_ExpiresAtExactBoundary(t *testing.T) {
 		t.Fatalf("first value = %q, want %q", result1.Value, "cached")
 	}
 
-	// 将时钟精确设为 ExpiresAt —— now.After(ExpiresAt) == false → 未过期
+	// Equality must synchronously refresh a BLOCK cache.
 	mock.SetTime(result1.ExpiresAt)
 
 	result2, err := supplier.GetWithContext(context.Background())
 	if err != nil {
 		t.Fatalf("expected no error at exact ExpiresAt, got: %v", err)
 	}
-	if result2 != result1 {
-		t.Error("expected the original cached result at exact ExpiresAt")
+	if result2 == result1 || !result2.ExpiresAt.After(mock.Now()) {
+		t.Error("expected a newly refreshed valid result at exact ExpiresAt")
 	}
 }
 
@@ -418,7 +417,6 @@ func TestBoundary_AllowExpiredBackoffSuppressesAsyncRefresh(t *testing.T) {
 	supplier := NewCachedResultSupplier(refreshFunc, enums.StaleValueBehaviorAllow)
 	supplier.clock = mock
 	// 缩短退避窗口使测试更快
-	supplier.staleRetryBackoff = 1 * time.Minute
 
 	// 建立缓存
 	r1, _ := supplier.Get()
@@ -464,13 +462,12 @@ func TestBoundary_BlockExpired_Backoff_FastFail(t *testing.T) {
 	var callCount int32
 	refreshFunc := func(_ context.Context) (*RefreshResult[string], error) {
 		atomic.AddInt32(&callCount, 1)
-		return nil, errors.New("idp down")
+		return nil, context.DeadlineExceeded
 	}
 
 	supplier := NewCachedResultSupplier(refreshFunc, enums.StaleValueBehaviorBlock)
 	supplier.clock = mock
 	// 缩短退避窗到 1 分钟,使"窗外重试"在测试尺度内可达。
-	supplier.staleRetryBackoff = 1 * time.Minute
 
 	// 建立初始缓存(用一次成功 refreshFunc 之外的注入)。
 	// refreshFunc 恒失败,故先直接 Put 一个会过期的缓存。
@@ -514,6 +511,7 @@ func TestBoundary_BlockExpired_Backoff_FastFail(t *testing.T) {
 
 	// 第三次:推进时钟越过退避窗 → 重试 doRefresh(再次失败)。
 	mock.SetTime(cached.ExpiresAt.Add(1 * time.Minute).Add(2 * time.Minute)) // +2min > 1min backoff
+	supplier.monotonicNow = func() time.Duration { return supplier.retryAt }
 	_, err = supplier.GetWithContext(context.Background())
 	if err == nil {
 		t.Fatal("expected error after backoff retry failure")

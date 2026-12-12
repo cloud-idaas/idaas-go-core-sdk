@@ -10,8 +10,99 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
 	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
+	"github.com/cloud-idaas/idaas-go-core-sdk/http"
+	"github.com/cloud-idaas/idaas-go-core-sdk/internal/implementation/authentication"
 	"github.com/cloud-idaas/idaas-go-core-sdk/provider"
+	"github.com/cloud-idaas/idaas-go-core-sdk/util"
 )
+
+// DefaultMetadataSourceOwner owns one default source for a fixed configuration
+// and transport snapshot. It is separate from user source overrides so timeout
+// and validation rules retain their existing meaning.
+type DefaultMetadataSourceOwner struct {
+	mu      sync.Mutex
+	config  *config.IDaaSClientConfig
+	client  http.HttpClient
+	baseCtx context.Context
+	cancel  context.CancelFunc
+	source  provider.OidcTokenProvider
+	closed  bool
+}
+
+// NewDefaultMetadataSourceOwner performs no I/O or implicit-source validation.
+// A non-metadata configuration needs no owner.
+func NewDefaultMetadataSourceOwner(cfg *config.IDaaSClientConfig, client http.HttpClient, base context.Context) *DefaultMetadataSourceOwner {
+	if cfg == nil || cfg.AuthnConfiguration == nil || cfg.AuthnConfiguration.AuthnMethod != enums.TokenAuthnMethodOidc || cfg.AuthnConfiguration.IdentityType == enums.AuthenticationIdentityHuman {
+		return nil
+	}
+	environment := cfg.AuthnConfiguration.ClientDeployEnvironment
+	if environment != enums.ClientDeployEnvironmentGoogleVm && environment != enums.ClientDeployEnvironmentAzureVm {
+		return nil
+	}
+	if base == nil {
+		base = context.Background()
+	}
+	ctx, cancel := context.WithCancel(base)
+	return &DefaultMetadataSourceOwner{config: cfg, client: client, baseCtx: ctx, cancel: cancel}
+}
+
+func (o *DefaultMetadataSourceOwner) GetOidcTokenWithContext(ctx context.Context) (string, error) {
+	o.mu.Lock()
+	if o.closed || o.baseCtx.Err() != nil {
+		o.mu.Unlock()
+		return "", context.Canceled
+	}
+	if o.source == nil {
+		source, err := buildDefaultMetadataSource(o.config, o.client, o.baseCtx)
+		if err != nil {
+			o.mu.Unlock()
+			return "", err
+		}
+		o.source = source
+	}
+	source := o.source
+	o.mu.Unlock()
+	token, err := source.GetOidcTokenWithContext(ctx)
+	if o.baseCtx.Err() != nil {
+		return "", context.Canceled
+	}
+	return token, err
+}
+
+func (o *DefaultMetadataSourceOwner) Close() error {
+	if o == nil {
+		return nil
+	}
+	o.mu.Lock()
+	o.closed = true
+	o.cancel()
+	source := o.source
+	o.source = nil
+	o.mu.Unlock()
+	if closer, ok := source.(interface{ Close() error }); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
+func buildDefaultMetadataSource(cfg *config.IDaaSClientConfig, client http.HttpClient, base context.Context) (provider.OidcTokenProvider, error) {
+	if cfg.AuthnConfiguration.ClientDeployEnvironment == enums.ClientDeployEnvironmentAzureVm {
+		return authentication.NewAzureVmOidcTokenProvider(client).WithBaseContext(base).WithImdsTimeout(HTTPBudget(cfg)), nil
+	}
+	if cfg.IssuerEndpoint == "" {
+		return nil, errors.NewConfigError(constants.IssuerEndpointNotFound, "issuer endpoint is required as audience source for GCP VM OIDC authentication", nil)
+	}
+	audience, err := util.ExtractUrlOrigin(cfg.IssuerEndpoint)
+	if err != nil {
+		return nil, errors.NewConfigError(constants.InvalidEndpointFormat, "failed to extract origin from issuer endpoint for GCP VM OIDC audience", err)
+	}
+	return authentication.NewGcpVmOidcTokenProvider(client, audience).WithBaseContext(base).WithImdsTimeout(HTTPBudget(cfg)), nil
+}
+
+func (p *IDaaSMachineCredentialProvider) WithDefaultMetadataSource(owner *DefaultMetadataSourceOwner) *IDaaSMachineCredentialProvider {
+	p.metadataOwner = owner
+	return p
+}
 
 // CredentialTimeout covers every serial source/HTTP operation plus scheduling.
 func CredentialTimeout(cfg *config.IDaaSClientConfig, custom bool, sourceTimeout time.Duration) time.Duration {

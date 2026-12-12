@@ -4,12 +4,12 @@
 
 | Task | Version |
 | --- | --- |
-| Development, race tests and release artifacts | Go 1.27.4 |
+| Development, race tests and release artifacts | Go 1.27.5 |
 | SDK compatibility | Go 1.18 |
 | Standard samples / slog adapter minimum | Go 1.21 |
 | Human federation example minimum | Go 1.25 |
 | Lint | Go 1.22.x and golangci-lint v1.62.0 |
-| Source vulnerability analysis | Go 1.26.11 and govulncheck v1.10.0 |
+| Source vulnerability analysis | Go 1.26.12 and govulncheck v1.10.0 |
 
 [CI](.github/workflows/ci.yml) defines the current tool versions and coverage threshold.
 
@@ -36,13 +36,13 @@ Real-service tests require separate setup; see [integration tests](integration/R
 Scan the SDK and example modules, then scan an artifact built with the release toolchain:
 
 ```sh
-GOTOOLCHAIN=go1.26.11 go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
-GOTOOLCHAIN=go1.26.11 govulncheck ./...
-GOTOOLCHAIN=go1.26.11 govulncheck -C samples ./...
-GOTOOLCHAIN=go1.26.11 govulncheck -C examples/human-federation ./...
-GOTOOLCHAIN=go1.27.4 go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+GOTOOLCHAIN=go1.26.12 go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+GOTOOLCHAIN=go1.26.12 govulncheck ./...
+GOTOOLCHAIN=go1.26.12 govulncheck -C samples ./...
+GOTOOLCHAIN=go1.26.12 govulncheck -C examples/human-federation ./...
+GOTOOLCHAIN=go1.27.5 go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
 mkdir -p build
-GOTOOLCHAIN=go1.27.4 go build -C samples -o ../build/vuln-obtain-token ./obtain-token
+GOTOOLCHAIN=go1.27.5 go build -C samples -o ../build/vuln-obtain-token ./obtain-token
 govulncheck -mode=binary build/vuln-obtain-token
 ```
 

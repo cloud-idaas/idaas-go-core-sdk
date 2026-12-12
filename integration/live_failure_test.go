@@ -170,8 +170,25 @@ func TestLiveCacheRecoveryAfterRejection(t *testing.T) {
 	}
 	client.fault(false, nil, nil)
 	clock.set(first.ExpirationTime().Add(-14 * time.Second))
-	got, err := p.GetCredential()
-	if err != nil || got == nil || got.GetAccessToken() == first.GetAccessToken() {
+	// The accelerated clock selects the refresh window; only real monotonic
+	// time can end the shared cooldown. Keep the same provider throughout.
+	recoveryDeadline := time.Now().Add(10 * time.Second)
+	var got credential.IDaaSCredential
+	for {
+		var err error
+		got, err = p.GetCredential()
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, cache.ErrRefreshInBackoff) {
+			t.Fatal("unexpected failure while waiting for cache recovery; raw error withheld")
+		}
+		if !time.Now().Before(recoveryDeadline) {
+			t.Fatal("shared failure cooldown did not end within the recovery budget")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got == nil || got.GetAccessToken() == first.GetAccessToken() {
 		t.Fatal("same provider did not recover with a newly issued token after backoff")
 	}
 	if client.count() != 3 {

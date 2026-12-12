@@ -4,6 +4,7 @@ import "fmt"
 
 // CredentialError 凭证操作失败
 type CredentialError struct {
+	retryMetadata
 	Code    string
 	Message string
 	Cause   error

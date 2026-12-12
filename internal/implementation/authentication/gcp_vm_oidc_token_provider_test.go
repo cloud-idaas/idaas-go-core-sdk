@@ -110,8 +110,8 @@ func TestGcpVmOidcTokenProvider_CacheHitWhenNotExpiring(t *testing.T) {
 	}
 }
 
-func TestGcpVmOidcTokenProvider_RefreshWhenSoonExpiring(t *testing.T) {
-	// 9 分钟后过期 -> 小于 10 分钟阈值 -> 必须刷新
+func TestGcpVmOidcTokenProvider_RefreshAtFixedPlan(t *testing.T) {
+	// Short TTL uses its fixed proportional refresh plan.
 	soonExpireToken := makeFakeJwt(time.Now().Add(9 * time.Minute).Unix())
 	farExpireToken := makeFakeJwt(time.Now().Add(time.Hour).Unix())
 
@@ -126,10 +126,13 @@ func TestGcpVmOidcTokenProvider_RefreshWhenSoonExpiring(t *testing.T) {
 	}
 
 	provider := NewGcpVmOidcTokenProvider(mock, "https://issuer.example.com")
+	clock := &metadataTestClock{}
+	clock.bind(&provider.metadataSource)
 	first, err := provider.GetOidcToken()
 	if err != nil {
 		t.Fatalf("first call failed: %v", err)
 	}
+	clock.set(provider.refreshAt)
 	second, err := provider.GetOidcToken()
 	if err != nil {
 		t.Fatalf("second call failed: %v", err)

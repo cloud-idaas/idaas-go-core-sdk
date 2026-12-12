@@ -116,11 +116,14 @@ func TestAbstractRefreshedCredentialProvider_AllowExpiredReturnsStaleAndError(t 
 		expiresIn:   3600,
 	}
 
-	// refreshFunc 返回一个已过期的结果，使后续 Get 进入过期分支。
+	clock := &mockClock{t: time.Now()}
+	// 先发布合法结果；直接返回过期结果必须视为刷新失败，不能建立成功缓存。
 	refreshFunc := func(ctx context.Context) (*cache.RefreshResult[credential.IDaaSCredential], error) {
 		return &cache.RefreshResult[credential.IDaaSCredential]{
-			Value:     mockCred,
-			ExpiresAt: time.Now().Add(-1 * time.Hour), // 已过期
+			Value:        mockCred,
+			ExpiresAt:    clock.Now().Add(time.Hour),
+			StaleTime:    clock.Now().Add(time.Hour),
+			PrefetchTime: clock.Now().Add(time.Hour),
 		}, nil
 	}
 
@@ -129,7 +132,9 @@ func TestAbstractRefreshedCredentialProvider_AllowExpiredReturnsStaleAndError(t 
 		enums.StaleValueBehaviorAllow,
 	)
 
-	// 建立缓存（cache miss → 同步刷新 → 存入已过期的结果）
+	provider.supplier.WithClock(clock)
+	t.Cleanup(func() { _ = provider.Close() })
+	// 建立合法缓存，再只推进期限钟到真实到期边界。
 	cred, err := provider.GetCredential()
 	if err != nil {
 		t.Fatalf("first GetCredential failed: %v", err)
@@ -139,6 +144,7 @@ func TestAbstractRefreshedCredentialProvider_AllowExpiredReturnsStaleAndError(t 
 	}
 
 	// ALLOW 过期：provider 应返回 (staleCred, ErrStaleCredentialReturned) 而非 (nil, err)
+	clock.Advance(time.Hour)
 	cred2, err2 := provider.GetCredentialWithContext(context.Background())
 	if err2 == nil {
 		t.Fatal("expected error for expired ALLOW (ErrStaleCredentialReturned), got nil")

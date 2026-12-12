@@ -16,7 +16,7 @@ on:
 
 env:
   MODULE_PATH: github.com/cloud-idaas/idaas-go-core-sdk
-  GO_STABLE: "1.27.4"
+  GO_STABLE: "1.27.5"
   GOVULNCHECK_VERSION: "v1.10.0"
 
 permissions:

@@ -28,6 +28,7 @@ type IDaaSCredentialProviderFactory struct {
 	pkcs7Source         provider.Pkcs7AttestedDocumentProvider
 	sourceTimeout       time.Duration
 	humanSource         *authentication.HumanFederatedOidcTokenProvider
+	metadataOwner       *implementation.DefaultMetadataSourceOwner
 	config              *config.IDaaSClientConfig
 	resolvedProxyConfig *config.ProxyConfiguration
 	httpClient          http.HttpClient
@@ -305,6 +306,7 @@ func (f *IDaaSCredentialProviderFactory) InitializeWithProxy(cfg *config.IDaaSCl
 	f.exchangeProviders = make(map[string]provider.IDaaSTokenExchangeCredentialProvider)
 	f.creating = make(map[string]*providerCreation)
 	f.baseCtx, f.baseCancel = context.WithCancel(context.Background())
+	f.metadataOwner = implementation.NewDefaultMetadataSourceOwner(cfg, httpClient, f.baseCtx)
 	f.initGeneration++
 	myGen := f.initGeneration
 	f.mu.Unlock()
@@ -344,6 +346,8 @@ func (f *IDaaSCredentialProviderFactory) Reset() {
 	exchangeProviders := f.exchangeProviders
 	humanSource := f.humanSource
 	f.humanSource = nil
+	metadataOwner := f.metadataOwner
+	f.metadataOwner = nil
 	// 清除 cache 包级观察 hook,避免 Reset 后旧 factory 实例(或新 Initialize
 	// 之前)仍向已失效的 listener 快照派发事件;Initialize 时重新安装。
 	cache.SetRefreshObserverHook(nil)
@@ -384,6 +388,7 @@ func (f *IDaaSCredentialProviderFactory) Reset() {
 	f.listenersMu.Unlock()
 	f.mu.Unlock()
 
+	_ = metadataOwner.Close()
 	if humanSource != nil {
 		closeProviderIfCloser(humanSource)
 	}
@@ -518,6 +523,7 @@ func (f *IDaaSCredentialProviderFactory) acquireCredentialProvider(scope string,
 	cfg, client, generation, handler := f.config, f.httpClient, f.initGeneration, f.userCodeHandler
 	pluginHTTPClient, pluginHTTPError := f.pluginHTTPClient, f.pluginHTTPError
 	oidcSource, pkcs7Source, sourceTimeout := f.oidcSource, f.pkcs7Source, f.sourceTimeout
+	metadataOwner := f.metadataOwner
 	f.mu.Unlock()
 	var created provider.IDaaSCredentialProvider
 	var err error
@@ -527,6 +533,7 @@ func (f *IDaaSCredentialProviderFactory) acquireCredentialProvider(scope string,
 	} else {
 		machine := implementation.NewIDaaSMachineCredentialProviderForScope(cfg, scope, effectiveStaleValueBehavior(cfg), client)
 		machine.WithCredentialSources(oidcSource, pkcs7Source, sourceTimeout).WithLifecycleContext(baseCtx)
+		machine.WithDefaultMetadataSource(metadataOwner)
 		if pluginHTTPClient != nil && pluginHTTPClient.RequireVerifiedTLS() == nil {
 			machine.WithPluginHTTPClient(pluginHTTPClient, nil)
 		} else if pluginHTTPError != nil {
@@ -662,6 +669,7 @@ func (f *IDaaSCredentialProviderFactory) createTokenExchangeProviderByScope(scop
 			oidcSource, sourceTimeout = f.humanSource, humanFederationSourceTimeout
 		}
 		newProvider.WithCredentialSources(oidcSource, f.pkcs7Source, sourceTimeout).WithLifecycleContext(f.baseCtx)
+		newProvider.WithDefaultMetadataSource(f.metadataOwner)
 		f.mu.RUnlock()
 
 		// 锁内登记

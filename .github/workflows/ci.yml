@@ -29,9 +29,9 @@ env:
   # SDK 承诺的最低 Go 版本
   GO_FLOOR: "1.18"
   # Pin the patched build/test toolchain; keep the independent Go 1.18 floor.
-  GO_STABLE: "1.27.4"
+  GO_STABLE: "1.27.5"
   # Pin source analysis separately; also scan the release-toolchain binary.
-  GO_VULN_SOURCE: "1.26.11"
+  GO_VULN_SOURCE: "1.26.12"
   GOVULNCHECK_VERSION: "v1.10.0"
   # 覆盖率下限（百分比）。
   # 实测行覆盖率 ~90%,门禁对齐实测值设为 90:既守住已覆盖范围,

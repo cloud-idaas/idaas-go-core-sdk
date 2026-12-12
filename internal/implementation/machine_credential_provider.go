@@ -33,6 +33,7 @@ type IDaaSMachineCredentialProvider struct {
 	// 不读 config.Scope：factory 按 scope 为每个 scope 各建一个 provider，共享同一份 config。
 	scope         string
 	oidcSource    provider.OidcTokenProvider
+	metadataOwner *DefaultMetadataSourceOwner
 	pkcs7Source   provider.Pkcs7AttestedDocumentProvider
 	sourceTimeout time.Duration
 	cancel        context.CancelFunc
@@ -290,9 +291,12 @@ func (p *IDaaSMachineCredentialProvider) getOidcCredential(ctx context.Context) 
 func (p *IDaaSMachineCredentialProvider) getOidcCredentialForDeployEnv(ctx context.Context, deployEnv enums.ClientDeployEnvironmentEnum) (credential.IDaaSCredential, error) {
 	var oidcToken string
 	var err error
-	if p.oidcSource != nil {
+	switch {
+	case p.oidcSource != nil:
 		oidcToken, err = fetchCustomAssertion(ctx, p.config, p.oidcSource, p.pkcs7Source, p.sourceTimeout)
-	} else {
+	case p.metadataOwner != nil:
+		oidcToken, err = p.metadataOwner.GetOidcTokenWithContext(ctx)
+	default:
 		oidcToken, err = fetchOidcToken(ctx, p.config, p.httpClient, deployEnv)
 	}
 	if err != nil {

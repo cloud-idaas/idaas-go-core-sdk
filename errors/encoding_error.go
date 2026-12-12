@@ -4,6 +4,7 @@ import "fmt"
 
 // EncodingError 编解码失败
 type EncodingError struct {
+	retryMetadata
 	Code    string
 	Message string
 	Cause   error

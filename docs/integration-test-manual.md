@@ -89,12 +89,17 @@ JWT `alg/kid` 的解码结果不代表签名已验证。
 
 | 用例 | 开关／配置 | 验证内容 |
 | --- | --- | --- |
-| `TestLiveCacheFailurePolicies`、`TestLiveCacheRecoveryAfterRejection` | Basic 配置 | 真实拒绝下的 STRICT/LENIENT、硬过期、退避及恢复；使用加速缓存时钟 |
+| `TestLiveCacheFailurePolicies` | Basic 配置 | 真实拒绝下的 STRICT/LENIENT、硬过期及退避；加速期限钟不解除冷却 |
+| `TestLiveCacheRecoveryAfterRejection` | Basic 配置 | 同一 Provider 在真实拒绝后自然等待首档冷却，再验证新票和恢复请求次数 |
 | `TestLiveRefreshWaitTimeoutAndCancellation`、`TestLiveConcurrentRefreshWithCanceledWaiters` | Basic 配置 | 共享等待及调用方取消 |
 | `TestLiveFactoryInitializationAndScopeRecovery` | 另需 `IDAAS_SECOND_SCOPE` | 初始化／新 scope 获取失败后的重试 |
 | `TestLiveTokenRotationAcrossExpiry` | `IDAAS_IT_CACHE_ROTATION=on` | 自然时间刷新及跨初始到期点交付 |
 | `TestLiveNaturalFailureAcrossExpiry` | `IDAAS_IT_NATURAL_FAILURE=STRICT` 或 `LENIENT` | 真实拒绝、自然硬过期、退避及恢复；两种模式分进程运行，超时 `30m` |
 | `TestLiveFailureBackoffErrorMetadata` | `IDAAS_IT_FAILURE_DIAGNOSTIC=on` | 固定分类诊断，使用加速时钟 |
+
+加速缓存期限钟只用于进入刷新或过期窗口，失败冷却使用独立单调时钟。
+恢复用例自然等待首档5～6秒冷却，轮询等待冷却的超时界限为10秒（不含上游请求耗时）；
+期间只接受退避错误，不通过 Invalidate 或重建 Provider 绕过冷却。
 
 ECS 自然刷新另设 `IDAAS_IT_ROTATION_SOURCE=ecs`、`IDAAS_IT_ECS=on`，
 使用专用 `pkcs7.json`；未设置 source 时使用 Basic。

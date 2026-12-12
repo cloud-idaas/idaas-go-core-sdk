@@ -22,10 +22,15 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/domain"
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
 	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
+	internalretry "github.com/cloud-idaas/idaas-go-core-sdk/internal/retry"
 	"github.com/cloud-idaas/idaas-go-core-sdk/logger"
+	"github.com/cloud-idaas/idaas-go-core-sdk/retry"
 )
 
 type DefaultHttpClient struct {
+	// These internal clock hooks support independent receive/body timing tests.
+	wallNow            func() time.Time
+	monotonicNow       func() time.Duration
 	client             *http.Client
 	connectTimeout     time.Duration
 	readTimeout        time.Duration
@@ -228,6 +233,18 @@ func (c *DefaultHttpClient) Execute(request *domain.HttpRequest) (*domain.HttpRe
 
 // ExecuteContext 执行带 context 的 HTTP 请求，ctx 取消/deadline 能中断进行中的网络 IO。
 func (c *DefaultHttpClient) ExecuteContext(ctx context.Context, request *domain.HttpRequest) (*domain.HttpResponse, error) {
+	resp, _, err := c.executeWithRetryMetadata(ctx, request)
+	return resp, err
+}
+
+// executeWithRetryMetadata fixes a safe snapshot before reading the body.
+func (c *DefaultHttpClient) executeWithRetryMetadata(ctx context.Context, request *domain.HttpRequest) (*domain.HttpResponse, retry.Metadata, error) {
+	var metadata retry.Metadata
+	resp, err := c.executeContext(ctx, request, &metadata)
+	return resp, metadata, errors.WithRetryMetadata(err, metadata)
+}
+
+func (c *DefaultHttpClient) executeContext(ctx context.Context, request *domain.HttpRequest, metadata *retry.Metadata) (*domain.HttpResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -352,6 +369,14 @@ func (c *DefaultHttpClient) ExecuteContext(ctx context.Context, request *domain.
 		return nil, classifyHttpErrorWithContext(err, usedProxy, beforeTLS)
 	}
 	defer resp.Body.Close()
+	wall, mono := time.Now, internalretry.MonotonicNow
+	if c.wallNow != nil {
+		wall = c.wallNow
+	}
+	if c.monotonicNow != nil {
+		mono = c.monotonicNow
+	}
+	*metadata = internalretry.Parse(resp.StatusCode, resp.Header, wall(), mono())
 
 	// LimitReader 封顶防超大响应拖垮内存；多读 1 字节判断是否被截断，超限直接返回错误不返回部分体。
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodySize+1))

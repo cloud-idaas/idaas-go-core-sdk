@@ -38,6 +38,7 @@ func RedactDescription(s string) string {
 // 按 OAuthCode 做行为分支（例如 device flow 区分 authorization_pending / slow_down /
 // access_denied / expired_token）。
 type OAuth2Error struct {
+	retryMetadata
 	HTTPStatus       int    // HTTP 状态码（如 400 / 401）
 	OAuthCode        string `json:"error"`             // 标准 error 字段
 	OAuthDescription string `json:"error_description"` // 标准 error_description 字段
@@ -83,7 +84,7 @@ func (e *OAuth2Error) Sanitized(cause error) *OAuth2Error {
 	if status < 100 || status > 599 {
 		status = 0
 	}
-	return NewOAuth2Error(status, e.logCode(), "", "", cause)
+	return CopyRetryMetadata(NewOAuth2Error(status, e.logCode(), "", "", cause), e).(*OAuth2Error)
 }
 
 // ErrorCode 实现 IDaaSError 接口

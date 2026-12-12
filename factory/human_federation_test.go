@@ -280,6 +280,9 @@ func TestHumanFederationRefreshFailurePolicy(t *testing.T) {
 				t.Fatalf("want one refresh during backoff, got %d", requests-before)
 			}
 			atomic.StoreInt64(&clock.nanos, now.Add(3575*time.Second).UnixNano())
+			// Advancing the credential clock does not end monotonic cooldown.
+			// Explicit invalidation begins a new generation for this recovery check.
+			p.(interface{ Invalidate() }).Invalidate()
 			if got, err := p.GetCredential(); err != nil || got == nil {
 				t.Fatal("successful refresh did not restore credential delivery", err)
 			}

@@ -117,8 +117,8 @@ func TestTokenPolicyDegradationRecovery(t *testing.T) {
 				return &RefreshResult[string]{Value: "new", PrefetchTime: now.Add(time.Hour), StaleTime: now.Add(2 * time.Hour), ExpiresAt: now.Add(3 * time.Hour)}, nil
 			}, enums.StaleValueBehaviorRefresh).WithClock(clock).WithTokenPolicy(tc.mode).WithScope(t.Name())
 			s.cachedResult = &RefreshResult[string]{Value: "old", StaleTime: now, ExpiresAt: now.Add(time.Minute)}
-			s.staleRetryBackoff = 0
 			_, _ = s.Get()
+			s.monotonicNow = func() time.Duration { return s.retryAt }
 			mu.Lock()
 			recovered = true
 			mu.Unlock()
@@ -279,6 +279,7 @@ func TestGenericCacheRetainsFailureEvents(t *testing.T) {
 	if value, err := s.Get(); value != nil || err == nil {
 		t.Fatalf("initial failure = %v, %v", value, err)
 	}
+	s.monotonicNow = func() time.Duration { return s.retryAt }
 	if value, err := s.Get(); err != nil || value == nil || value.Value != "new" {
 		t.Fatalf("recovery = %v, %v", value, err)
 	}

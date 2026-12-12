@@ -4,6 +4,7 @@ import "fmt"
 
 // ClientError 客户端错误 (4xx + 连接失败 + 重定向)
 type ClientError struct {
+	retryMetadata
 	Code    string
 	Message string
 	Cause   error

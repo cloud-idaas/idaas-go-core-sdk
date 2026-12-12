@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -535,7 +534,7 @@ func TestGetWithContext_Expired_RefreshFail(t *testing.T) {
 	mock := NewMockClock(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
 
 	refreshFunc := func(_ context.Context) (*RefreshResult[string], error) {
-		return nil, errors.New("refresh failed")
+		return nil, context.DeadlineExceeded
 	}
 
 	supplier := NewCachedResultSupplier(refreshFunc, enums.StaleValueBehaviorRefresh)
@@ -569,10 +568,10 @@ func TestGetWithContext_Expired_RefreshFail(t *testing.T) {
 	if !errors.Is(err, ErrStaleCredentialReturned) {
 		t.Errorf("expected errors.Is(err, ErrStaleCredentialReturned), got %v", err)
 	}
-	if !strings.Contains(err.Error(), "refresh failed") {
+	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("expected underlying refresh cause to be retained, got %v", err)
 	}
-	if _, backoffErr := supplier.GetWithContextAndCause(context.Background()); !errors.Is(backoffErr, ErrStaleCredentialReturned) || !strings.Contains(backoffErr.Error(), "refresh failed") {
+	if _, backoffErr := supplier.GetWithContextAndCause(context.Background()); !errors.Is(backoffErr, ErrStaleCredentialReturned) || !errors.Is(backoffErr, context.DeadlineExceeded) {
 		t.Errorf("expected backoff stale error to retain cause and match ErrStaleCredentialReturned, got %v", backoffErr)
 	}
 	if _, legacyErr := supplier.Get(); legacyErr != ErrStaleCredentialReturned {

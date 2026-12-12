@@ -294,6 +294,8 @@ Delegation requires an explicit actor type; see [authentication and exchange](do
 | `ClientRequestCanceled` | Caller cancellation/deadline; inspect with `errors.Is` |
 | `CachedRefreshInBackoff` | Previous refresh failure and retry backoff |
 
+Refresh failures use a shared cooldown per provider: 5–6, 10–12, 20–24, then 25–30 seconds. A valid `Retry-After` on a retryable response can require a longer wait. Normal reads and credential expiration do not reset this cooldown. `WithClock` controls credential deadlines; cooldowns use a separate monotonic clock. Current-flight callback errors retain their existing identity, while subsequent cooldown diagnostics use independent sanitized snapshots.
+
 Use `errors.As` for typed errors and `ErrorCode()`. Raw bodies, full descriptions,
 unwrapped causes, token getters and JSON serialization may contain credentials; do not log them.
 See [error diagnostics](docs/core-parity-migration.md#error-diagnostics).

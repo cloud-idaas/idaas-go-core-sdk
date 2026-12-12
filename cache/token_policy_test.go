@@ -205,7 +205,7 @@ func TestTokenPolicyAsyncRejectionInvalidatesSnapshots(t *testing.T) {
 	start := time.Unix(1700000000, 0)
 	clock := &parityClock{}
 	clock.set(start)
-	denial := errors.New("federation refused")
+	denial := sdkerrors.NewOAuth2Error(401, "invalid_grant", "federation refused", "", nil)
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var calls int32
@@ -233,16 +233,16 @@ func TestTokenPolicyAsyncRejectionInvalidatesSnapshots(t *testing.T) {
 	close(release)
 	<-call.done
 
-	if got, err := s.Get(); got != nil || err != denial {
-		t.Fatal("backoff did not return the original refusal", err)
+	if got, err := s.Get(); got != nil || !sdkerrors.HasCode(err, "invalid_grant") || err == denial {
+		t.Fatal("backoff did not return an independent safe refusal", err)
 	}
-	if got, err := s.tokenDelivery(old, nil, false, false); got != nil || err != denial {
+	if got, err := s.tokenDelivery(old, nil, false, false); got != nil || !sdkerrors.HasCode(err, "invalid_grant") {
 		t.Fatal("an earlier snapshot bypassed the committed refusal", err)
 	}
 	if atomic.LoadInt32(&calls) != 1 {
 		t.Fatal("retried during backoff")
 	}
-	clock.set(start.Add(s.staleRetryBackoff))
+	s.monotonicNow = func() time.Duration { return s.retryAt }
 	if got, err := s.Get(); got == nil || got.Value != "new" || err != nil {
 		t.Fatal("did not recover after the backoff", err)
 	}
@@ -277,8 +277,8 @@ func TestTokenBackoffDiagnosticPreservesLegacySentinel(t *testing.T) {
 	if _, err := s.Get(); err != ErrRefreshInBackoff {
 		t.Fatalf("旧接口的退避哨兵已改变：%v", err)
 	}
-	if result, err := s.GetWithContextAndCause(context.Background()); result != nil || !errors.Is(err, ErrRefreshInBackoff) || !errors.Is(err, failure) {
-		t.Fatalf("详细错误缺失或返回过期值：%v", err)
+	if result, err := s.GetWithContextAndCause(context.Background()); result != nil || !errors.Is(err, ErrRefreshInBackoff) || errors.Is(err, failure) {
+		t.Fatalf("冷却错误应保留哨兵并丢弃未知可变来源：%v", err)
 	}
 }
 

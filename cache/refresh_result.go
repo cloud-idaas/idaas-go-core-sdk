@@ -10,32 +10,30 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/util"
 )
 
-// RefreshResult 泛型刷新结果。双时间点模型对齐 Java/Python：
-// StaleTime=expiresAt-expiresIn/5(80%) 过此返回旧值并异步刷新；
-// PrefetchTime=expiresAt-expiresIn/3(67%) 过此触发后台预取；
-// ExpiresAt=真实过期时间，用于 jitter 区间收缩（Go 超集）。
-// Error 字段已移除（破坏性变更）：错误改由 Refresh 的 error 返回值承担。
+// RefreshResult 保存缓存值及刷新、过期时间点。
+// StaleTime 和 PrefetchTime 分别以原始有效期的80%和约67%为基准，再按可用窗口加抖动。
+// ExpiresAt 是硬过期时间；具体刷新、等待和旧值交付行为由 CachedResultSupplier 的策略决定。
 type RefreshResult[T any] struct {
 	Value        T
-	StaleTime    time.Time // expiresAt - expiresIn/5 (80%)
-	PrefetchTime time.Time // expiresAt - expiresIn/3 (67%)
-	ExpiresAt    time.Time // 真实过期时间，用于 jitter 区间收缩
+	StaleTime    time.Time // stale策略边界，以80%有效期为基准，包含抖动
+	PrefetchTime time.Time // 预取边界，以约67%有效期为基准，包含抖动
+	ExpiresAt    time.Time // 真实过期时间，不因抖动或复制延长
 }
 
-// IsExpired 判断是否已过期 (使用注入的 Clock)。
+// IsExpired 使用包级 Clock 判断是否已到达过期时间。
 func (r *RefreshResult[T]) IsExpired() bool {
-	return GetClock().Now().After(r.ExpiresAt)
+	return !GetClock().Now().Before(r.ExpiresAt)
 }
 
 // IsStale 判断是否进入 stale 阶段（已过 StaleTime 但未过 ExpiresAt）。
 func (r *RefreshResult[T]) IsStale() bool {
 	now := GetClock().Now()
-	return now.After(r.StaleTime) && !now.After(r.ExpiresAt)
+	return !now.Before(r.StaleTime) && now.Before(r.ExpiresAt)
 }
 
 // ShouldPrefetch 判断是否到达预取时间点。
 func (r *RefreshResult[T]) ShouldPrefetch() bool {
-	return GetClock().Now().After(r.PrefetchTime)
+	return !GetClock().Now().Before(r.PrefetchTime)
 }
 
 // WillSoonExpire 判断是否即将过期（兼容旧接口，threshold 参数保留）。

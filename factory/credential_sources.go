@@ -79,6 +79,8 @@ func (f *IDaaSCredentialProviderFactory) failInitialization(generation uint64) {
 	ownedHTTPClient, pluginHTTPClient := f.ownedHTTPClient, f.pluginHTTPClient
 	humanSource := f.humanSource
 	f.humanSource = nil
+	metadataOwner := f.metadataOwner
+	f.metadataOwner = nil
 	if cancel != nil {
 		cancel()
 	}
@@ -91,6 +93,7 @@ func (f *IDaaSCredentialProviderFactory) failInitialization(generation uint64) {
 	f.baseCtx, f.baseCancel = nil, nil
 	f.providers = make(map[string]provider.IDaaSCredentialProvider)
 	f.mu.Unlock()
+	_ = metadataOwner.Close()
 	if humanSource != nil {
 		closeProviderIfCloser(humanSource)
 	}

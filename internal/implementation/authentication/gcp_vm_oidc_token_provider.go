@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
@@ -30,14 +29,12 @@ import (
 // 实现细节：
 // 1. audience 由调用方传入，约定为 IDaaS 配置中的 issuer endpoint
 // 2. 元数据服务返回的是 JWT 字符串（裸 token，非 JSON）
-// 3. 复用 parseJwtExpiration（与 FileOidcTokenProvider 一致）解析 exp，过期前 10 分钟刷新
+// 3. 复用 parseJwtExpiration（与 FileOidcTokenProvider 一致）解析 exp，按固定 TTL 比例提前刷新
 type GcpVmOidcTokenProvider struct {
 	httpClient http.HttpClient
 	audience   string
 
-	mu          sync.Mutex
-	cachedToken string
-	expiresAt   int64 // unix 秒
+	metadataSource
 }
 
 // NewGcpVmOidcTokenProvider 创建 GcpVmOidcTokenProvider
@@ -46,18 +43,19 @@ type GcpVmOidcTokenProvider struct {
 // httpClient：HTTP 客户端（必填）
 func NewGcpVmOidcTokenProvider(httpClient http.HttpClient, audience string) *GcpVmOidcTokenProvider {
 	return &GcpVmOidcTokenProvider{
-		httpClient: httpClient,
-		audience:   audience,
+		httpClient:     httpClient,
+		audience:       audience,
+		metadataSource: newMetadataSource(),
 	}
 }
 
-// GetOidcToken 获取 OIDC Token（带轻量缓存，过期前 10 分钟刷新）
+// GetOidcToken 获取 OIDC Token（带轻量缓存，按固定 TTL 比例提前刷新）
 func (p *GcpVmOidcTokenProvider) GetOidcToken() (string, error) {
 	return p.GetOidcTokenWithContext(context.Background())
 }
 
 // GetOidcTokenWithContext 获取 OIDC Token,带 context。
-// ctx 透传到 GCP 元数据服务请求,使调用方可取消长时间挂起的元数据调用。
+// ctx 只控制本调用的等待，共享请求使用来源宿主的整体预算。
 func (p *GcpVmOidcTokenProvider) GetOidcTokenWithContext(ctx context.Context) (string, error) {
 	if p.audience == "" {
 		return "", errors.NewConfigError(
@@ -67,16 +65,12 @@ func (p *GcpVmOidcTokenProvider) GetOidcTokenWithContext(ctx context.Context) (s
 		)
 	}
 
-	p.mu.Lock()
-	if p.cachedToken != "" && !p.willSoonExpire() {
-		token := p.cachedToken
-		p.mu.Unlock()
-		return token, nil
-	}
-	p.mu.Unlock()
+	return p.get(ctx, constants.GcpVmIdentityTokenFetchFailed, "gcp.imds", p.fetchImds)
+}
 
+func (p *GcpVmOidcTokenProvider) fetchImds(ctx context.Context) (token string, expiresAt int64, err error) {
 	tokenUrl := fmt.Sprintf(constants.GcpVmIdentityTokenUrlTemplate, url.QueryEscape(p.audience))
-	resp, err := p.httpClient.ExecuteContext(ctx, &domain.HttpRequest{
+	resp, metadata, err := http.ExecuteContextWithRetryMetadata(p.httpClient, ctx, &domain.HttpRequest{
 		Method: enums.HttpMethodGet,
 		URL:    tokenUrl,
 		Headers: map[string]string{
@@ -84,40 +78,36 @@ func (p *GcpVmOidcTokenProvider) GetOidcTokenWithContext(ctx context.Context) (s
 		},
 	})
 	if err != nil {
-		return "", errors.NewCredentialError(
+		return "", 0, errors.WithRetryMetadata(errors.NewCredentialError(
 			constants.GcpVmIdentityTokenFetchFailed,
 			"Failed to fetch GCP VM identity token",
 			err,
-		)
+		), metadata)
 	}
 	if !resp.IsSuccess() {
-		return "", metadataResponseError(
+		return "", 0, errors.WithRetryMetadata(metadataResponseError(
 			constants.ClientError,
 			"Failed to fetch GCP VM identity token",
 			resp,
-		)
+		), metadata)
 	}
 
-	token := strings.TrimSpace(string(resp.Body))
+	token = strings.TrimSpace(string(resp.Body))
 	if token == "" {
-		return "", errors.NewCredentialError(
+		return "", 0, errors.WithRetryMetadata(errors.NewCredentialError(
 			constants.GcpVmIdentityTokenEmpty,
 			"GCP VM identity token response body is empty",
 			nil,
-		)
+		), metadata)
 	}
 
 	exp, err := parseJwtExpiration(token)
 	if err != nil {
-		// JWT 解析失败不阻断使用：缓存 token 但禁用 exp 缓存策略（每次都重新拉取）
+		// JWT 解析失败不阻断本轮使用，也不跨轮缓存成功结果。
 		exp = 0
 	}
 
-	p.mu.Lock()
-	p.cachedToken = token
-	p.expiresAt = exp
-	p.mu.Unlock()
-	return token, nil
+	return token, exp, nil
 }
 
 // Audience 返回当前 audience 值
@@ -125,11 +115,14 @@ func (p *GcpVmOidcTokenProvider) Audience() string {
 	return p.audience
 }
 
-// willSoonExpire 判断 token 是否即将在缓冲时间内过期
-func (p *GcpVmOidcTokenProvider) willSoonExpire() bool {
-	if p.expiresAt <= 0 {
-		return true
-	}
-	now := time.Now().Unix()
-	return (p.expiresAt - now) < constants.TokenRefreshBufferSeconds
+// WithBaseContext sets the source owner before the provider is published.
+func (p *GcpVmOidcTokenProvider) WithBaseContext(ctx context.Context) *GcpVmOidcTokenProvider {
+	p.configure(ctx, p.imdsTimeout)
+	return p
+}
+
+// WithImdsTimeout sets the shared IMDS operation budget before publication.
+func (p *GcpVmOidcTokenProvider) WithImdsTimeout(d time.Duration) *GcpVmOidcTokenProvider {
+	p.imdsTimeout = d
+	return p
 }

@@ -4,6 +4,7 @@ import "fmt"
 
 // HttpError 通用 HTTP 错误
 type HttpError struct {
+	retryMetadata
 	Code       string
 	Message    string
 	StatusCode int
