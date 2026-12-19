@@ -334,9 +334,7 @@ func TestGetTokenByClientCredentials_NetworkError(t *testing.T) {
 	if err == nil {
 		t.Fatal("Expected error, got nil")
 	}
-	if err.Error() != "network error" {
-		t.Errorf("Expected 'network error', got: %v", err)
-	}
+	checkTransportFailure(t, err, mockClient.Error, "network error")
 }
 
 // TestGetTokenByClientCredentials_InvalidJson 测试无效的 JSON 响应
@@ -676,9 +674,7 @@ func TestGetDeviceCode_NetworkError(t *testing.T) {
 	if err == nil {
 		t.Fatal("Expected error, got nil")
 	}
-	if err.Error() != "network error" {
-		t.Errorf("Expected 'network error', got: %v", err)
-	}
+	checkTransportFailure(t, err, mockClient.Error, "network error")
 }
 
 // TestGetDeviceCode_InvalidJson 测试无效的 JSON 响应
@@ -765,9 +761,7 @@ func TestGetTokenByDeviceCode_NetworkError(t *testing.T) {
 	if err == nil {
 		t.Fatal("Expected error, got nil")
 	}
-	if err.Error() != "network error" {
-		t.Errorf("Expected 'network error', got: %v", err)
-	}
+	checkTransportFailure(t, err, mockClient.Error, "network error")
 }
 
 // TestGetTokenByDeviceCode_InvalidJson 测试无效的 JSON 响应

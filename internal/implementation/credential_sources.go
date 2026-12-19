@@ -85,6 +85,20 @@ func (o *DefaultMetadataSourceOwner) Close() error {
 	return nil
 }
 
+// ResetFailureCooldown clears any recorded IMDS failure cooldown during warmup retries
+// while keeping an already obtained valid IMDS token cached.
+func (o *DefaultMetadataSourceOwner) ResetFailureCooldown() {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	source := o.source
+	o.mu.Unlock()
+	if resetter, ok := source.(interface{ ResetFailureCooldown() }); ok {
+		resetter.ResetFailureCooldown()
+	}
+}
+
 func buildDefaultMetadataSource(cfg *config.IDaaSClientConfig, client http.HttpClient, base context.Context) (provider.OidcTokenProvider, error) {
 	if cfg.AuthnConfiguration.ClientDeployEnvironment == enums.ClientDeployEnvironmentAzureVm {
 		return authentication.NewAzureVmOidcTokenProvider(client).WithBaseContext(base).WithImdsTimeout(HTTPBudget(cfg)), nil

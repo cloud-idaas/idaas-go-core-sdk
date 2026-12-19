@@ -66,7 +66,7 @@ resetting and acquire new providers after reinitialization.
   Equivalent sets share a provider and cache. Different sets and `.all` remain separate.
   Standalone HUMAN accepts OAuth scopes such as `openid offline_access`.
 - CLIENT and federated HUMAN fetch the default application token synchronously during initialization.
-  First acquisition for a new scope also fetches synchronously. Concurrent callers share the fetch, and failures remain retryable.
+  First acquisition for a new scope also fetches synchronously. Concurrent callers share the fetch. Only default-scope warmup retries throttling and transient failures up to three times.
 - Standalone HUMAN starts device authorization on credential acquisition when needed. Federated HUMAN can
   prompt during initialization. Both modes bind the human session cache to the instance, human client, token
   endpoint, device authorization endpoint and requested human scope. Legacy unbound caches require fresh authorization.
@@ -94,7 +94,10 @@ Federation, PCA and plugin configuration should use a file or configuration obje
 - Core caches prefetch, share refresh work and reject expired tokens at delivery. In the shared-refresh
   waiting phase, `LENIENT` may fall back to a still-valid token after failure. `STRICT` returns the failure.
   During prefetch, both policies may continue delivering valid tokens after a transient failure.
-  A definitive HUMAN federation refusal discards the cached application token for the affected scope in both policies, including during prefetch.
+  Explicit HUMAN revocation blocks delivery for the affected application or scope under either policy, including during prefetch.
+- A failed cold acquisition has no local cooldown. Renewal and post-expiry failures use 1, 2, 4, 8, then 10 seconds plus 0–20% jitter.
+  At hard expiry, reset the pre-expiry local delay once. A server delay on throttling or HTTP 503/429 survives expiry for its remaining duration (capped at 60 seconds).
+  A failed rescue starts a fresh cooldown at a 1-second base. See the [upgrade guide](../README.md#startup-and-refresh).
 
 Legacy policy aliases:
 
@@ -103,7 +106,7 @@ Legacy policy aliases:
 | `FAIL_FAST` / `FAIL_CLOSED` / `staleValueBehavior=BLOCK` | `STRICT` |
 | `FAIL_OPEN` / `staleValueBehavior=ALLOW` or `REFRESH` | `LENIENT` |
 
-Unknown or conflicting explicit settings are rejected. Generic Adapter cache semantics are unchanged.
+Unknown or conflicting explicit settings are rejected. Configure the Akless STS refresh policy separately on the adapter.
 
 ## Authentication and exchange
 
@@ -154,8 +157,11 @@ obtain a fresh snapshot from the provider for each request rather than using tha
 
 ## Error diagnostics
 
+OAuth form requests now use a sanitized summary for custom HTTP transport failures. Replace direct error comparisons and message matching with `errors.Is` or `errors.As`. The original cause may contain credentials. Do not log it.
+
 Use typed errors, `ErrorCode()`, HTTP status, RequestId and `errors.Is`/`errors.As` for classification.
-Automatic SDK error summaries omit upstream bodies, descriptions, unknown response codes and panic payloads.
+Use `Classify(err)` from `github.com/cloud-idaas/idaas-go-core-sdk/errors` for retry decisions.
+Automatic SDK summaries retain bounded service codes, including previously unknown identifiers, and omit upstream bodies, descriptions and panic payloads.
 Treat upstream fields as untrusted; log only allowlisted codes, numeric status and application-approved trace metadata.
 
 `ErrorMessage()`, `FullDescription()`, `RawBody`, unwrapped causes and extension errors are explicit diagnostics
@@ -198,28 +204,31 @@ An earlier applicable context deadline wins.
 
 ## User-Agent
 
-Core sends `idaas-go-core-sdk/<version>` with Go runtime, OS and architecture.
-Installed modules use build metadata; unstamped source/local replacements use `0.0.0-dev`.
+Core sends `idaas-go-core-sdk/<version> Go/<go-version> OS(<goos>; <goarch>)`.
+Installed modules use build metadata; unstamped source/local replacements use `unknown`.
 When migrating from `cloud-idaas-go-sdk`, update User-Agent analytics and log filters.
 
 Optional `HttpConfiguration` fields:
 
 | Field | Behavior |
 | --- | --- |
+| `userAgent` | Full header replacement (1–512 printable ASCII bytes); invalid values log a warning and fall back to default |
 | `userAgentHostnameEnabled` | Default true; false omits hostname and its lookup |
 | `userAgentHostname` | Host alias; otherwise local `os.Hostname` |
 | `userAgentApplicationName` / `userAgentApplicationVersion` | Application labels |
 | `userAgentDeploymentEnvironment` | Deployment label |
 
-Metadata must be printable ASCII, at most 256 bytes per field and 2048 bytes for the complete header.
-An explicit request User-Agent overrides the generated value.
+Labels are sanitized to `[A-Za-z0-9._+-]` (at most 128 characters per field) within a 512-byte budget for the complete header.
+An explicit valid request User-Agent overrides the generated value; invalid headers log a warning and fall back to the generated default.
 
-Dependent SDKs use `http.BuildUserAgentWithModule(httpConfig, modulePath, stampedVersion)` to append
-their own repository/version. Go akless adapters inherit Core metadata through their factories;
+Dependent SDKs use `http.BuildUserAgentWithModule(httpConfig, modulePath, stampedVersion)` to place
+their own `<repository>/<version>` ahead of Core. Go akless adapters inherit Core metadata through their factories;
 `WithUserAgentConfiguration` configures it for advanced constructors.
-The official plugin preserves its upstream SDK User-Agent and `ALIBABA_CLOUD_USER_AGENT` while adding Core/plugin metadata.
+The authentication plugin sends `<plugin>/<version> <core>/<version> Go/<go-version> OS(<goos>; <goarch>)` without the upstream AlibabaCloud prefix and ignores `ALIBABA_CLOUD_USER_AGENT`.
 
 ## 从 Go v0.1.1-beta.0 升级到当前源码
+
+- OAuth 表单请求遇到自定义 HTTP 传输错误时，SDK 返回脱敏摘要。请用 `errors.Is` 或 `errors.As` 判断原因，避免直接比较错误对象或匹配错误文本。原始错误可能包含凭据，请勿记录。
 
 以下说明以 `v0.1.1-beta.0` 为升级源版本，目标为本文所述的当前源码；未发布变更见 [Unreleased](../CHANGELOG.md#unreleased)。
 

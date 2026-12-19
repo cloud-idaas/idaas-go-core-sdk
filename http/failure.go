@@ -32,5 +32,5 @@ func newHTTPFailure(code, message string, status int, cause error) *errors.HttpE
 // have already arrived. Honor the service-specific header before common ones.
 func responseBodyFailure(resp *http.Response, failure *errors.HttpError) *errors.HttpError {
 	response := domain.HttpResponse{Headers: resp.Header}
-	return failure.WithRequestId(response.RequestIdMatching(diagnostic.ValidIdentifier, "X-Acs-Request-Id"))
+	return failure.WithRequestId(response.RequestIdMatching(diagnostic.ValidIdentifier))
 }

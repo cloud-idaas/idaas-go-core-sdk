@@ -1,8 +1,11 @@
 package errors
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
 
 	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
 )
@@ -65,26 +68,102 @@ func (e OAuth2Error) String() string { return (&e).Error() }
 // GoString omits raw descriptions, bodies, URIs and causes from Go-syntax output.
 func (e OAuth2Error) GoString() string { return e.String() }
 
-func (e *OAuth2Error) logCode() string {
-	switch e.OAuthCode {
-	case "invalid_request", "invalid_client", "invalid_client_credential", "invalid_grant", "unauthorized_client",
-		"unsupported_grant_type", "unsupported_response_type", "invalid_scope",
-		"access_denied", "server_error", "temporarily_unavailable", "invalid_token",
-		"insufficient_scope", "authorization_pending", "slow_down", "expired_token",
-		"interaction_required", "login_required", "consent_required", "invalid_target":
-		return e.OAuthCode
-	default:
-		return constants.OAuth2Failed
-	}
+var (
+	boundedErrorCodePattern  = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._:-]{0,127}$`)
+	boundedHTTPStatusPattern = regexp.MustCompile(`^[345]\d{2}$`)
+	boundedRequestIdPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+)
+
+// IsBoundedErrorCode 判断候选错误码是否符合跨语言受限标识符规范，且不含敏感凭据模式。
+func IsBoundedErrorCode(code string) bool {
+	return (boundedErrorCodePattern.MatchString(code) || boundedHTTPStatusPattern.MatchString(code)) &&
+		RedactDescription(code) == code
 }
 
-// Sanitized 生成可安全透传的协议错误，只保留已知错误码、HTTP 状态和调用方提供的安全原因。
+// IsValidRequestId 判断请求 ID 是否符合跨语言受限标识符规范。
+func IsValidRequestId(requestId string) bool {
+	return boundedRequestIdPattern.MatchString(requestId) && RedactDescription(requestId) == requestId
+}
+
+// UnmarshalJSON 按 error -> error_code -> Code -> code 优先级解码协议与网关错误码。
+func (e *OAuth2Error) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		var probe map[string]interface{}
+		return json.Unmarshal(data, &probe)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return err
+	}
+	if fields == nil {
+		return nil
+	}
+	e.OAuthCode = extractWireErrorCode(fields)
+	e.OAuthDescription = extractFirstJSONString(fields, "error_description", "Message", "message")
+	e.OAuthURI = extractFirstJSONString(fields, "error_uri")
+	return nil
+}
+
+func extractWireErrorCode(fields map[string]json.RawMessage) string {
+	for _, key := range []string{"error", "error_code", "Code", "code"} {
+		raw, ok := fields[key]
+		if !ok {
+			continue
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			if s != "" {
+				return s
+			}
+			continue
+		}
+		rawTrimmed := bytes.TrimSpace(raw)
+		if len(rawTrimmed) == 3 && rawTrimmed[0] >= '3' && rawTrimmed[0] <= '5' &&
+			rawTrimmed[1] >= '0' && rawTrimmed[1] <= '9' &&
+			rawTrimmed[2] >= '0' && rawTrimmed[2] <= '9' {
+			var num int
+			if err := json.Unmarshal(rawTrimmed, &num); err == nil && num >= 300 && num <= 599 {
+				return strconv.Itoa(num)
+			}
+		}
+		// Unsupported field types are not candidates. Try the next wire name.
+	}
+	return ""
+}
+
+func extractFirstJSONString(fields map[string]json.RawMessage, keys ...string) string {
+	for _, key := range keys {
+		raw, ok := fields[key]
+		if !ok {
+			continue
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil && s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func (e *OAuth2Error) logCode() string {
+	if IsBoundedErrorCode(e.OAuthCode) {
+		return e.OAuthCode
+	}
+	return constants.OAuth2Failed
+}
+
+// Sanitized 生成可安全透传的协议错误，保留受限格式错误码、合法请求 ID、HTTP 状态和调用方提供的安全原因。
 func (e *OAuth2Error) Sanitized(cause error) *OAuth2Error {
 	status := e.HTTPStatus
 	if status < 100 || status > 599 {
 		status = 0
 	}
-	return CopyRetryMetadata(NewOAuth2Error(status, e.logCode(), "", "", cause), e).(*OAuth2Error)
+	reqId := ""
+	if IsValidRequestId(e.requestId) {
+		reqId = e.requestId
+	}
+	return CopyRetryMetadata(NewOAuth2Error(status, e.logCode(), "", "", cause).WithRequestId(reqId), e).(*OAuth2Error)
 }
 
 // ErrorCode 实现 IDaaSError 接口

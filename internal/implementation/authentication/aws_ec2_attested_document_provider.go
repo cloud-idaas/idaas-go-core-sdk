@@ -70,7 +70,11 @@ func (p *AwsEc2AttestedDocumentProvider) GetAttestedDocumentWithContext(ctx cont
 	}
 
 	// PKCS7 去除所有换行和空格，合并为单行 Base64
-	return stripWhitespace(pkcs7Raw), nil
+	doc := stripWhitespace(pkcs7Raw)
+	if doc == "" {
+		return "", errors.NewCredentialError("EmptyEc2IdentityDocument", "empty EC2 identity document", nil)
+	}
+	return doc, nil
 }
 
 // fetchMetadataToken 通过 IMDSv2 协议获取 metadata token
@@ -96,6 +100,9 @@ func (p *AwsEc2AttestedDocumentProvider) fetchMetadataToken(ctx context.Context)
 			"Failed to fetch EC2 IMDSv2 metadata token",
 			resp,
 		)
+	}
+	if strings.TrimSpace(string(resp.Body)) == "" {
+		return "", errors.NewCredentialError("EmptyEc2MetadataToken", "empty EC2 metadata token", nil)
 	}
 	return string(resp.Body), nil
 }

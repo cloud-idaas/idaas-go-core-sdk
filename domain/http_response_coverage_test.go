@@ -58,16 +58,17 @@ func TestRequestId_FromBodyCamel(t *testing.T) {
 	}
 }
 
-// TestRequestId_HeaderPriority 头部优先于 body。
-func TestRequestId_HeaderPriority(t *testing.T) {
+// TestRequestId_BodyPriority 响应体优先于响应头。
+func TestRequestId_BodyPriority(t *testing.T) {
 	r := &HttpResponse{
 		Headers: map[string][]string{
-			"X-Request-Id": {"from-header"},
+			"X-IDaaS-Request-Id": {"from-idaas-header"},
+			"X-Request-Id":       {"from-header"},
 		},
 		Body: []byte(`{"request_id":"from-body"}`),
 	}
-	if got := r.RequestId(); got != "from-header" {
-		t.Errorf("RequestId() = %q, want %q (header should take priority)", got, "from-header")
+	if got := r.RequestId(); got != "from-body" {
+		t.Errorf("RequestId() = %q, want %q (body should take priority)", got, "from-body")
 	}
 }
 
@@ -301,5 +302,70 @@ func TestFirstNonEmpty(t *testing.T) {
 				t.Errorf("firstNonEmpty(%v) = %q, want %q", tt.values, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestRequestId_FullPriorityAndMultiEnvValidation(t *testing.T) {
+	// Body priority: request_id -> RequestId -> requestId
+	r1 := &HttpResponse{
+		Body:    []byte(`{"RequestId":"pascal_id","requestId":"camel_id"}`),
+		Headers: map[string][]string{"X-IDaaS-Request-Id": {"header_id"}},
+	}
+	if got := r1.RequestId(); got != "pascal_id" {
+		t.Fatalf("RequestId() = %q, want pascal_id", got)
+	}
+
+	// Header priority: X-IDaaS-Request-Id -> X-Acs-Request-Id -> X-Request-Id -> X-Ca-Request-Id
+	r2 := &HttpResponse{
+		Headers: map[string][]string{
+			"x-idaas-request-id": {"reqpre_20261218_01"},
+			"X-Acs-Request-Id":   {"acs_1"},
+			"X-Request-Id":       {"req_1"},
+			"X-Ca-Request-Id":    {"ca_1"},
+		},
+	}
+	if got := r2.RequestId(); got != "reqpre_20261218_01" {
+		t.Fatalf("RequestId() = %q, want reqpre_20261218_01", got)
+	}
+
+	r3 := &HttpResponse{
+		Headers: map[string][]string{
+			"X-Acs-Request-Id": {"0123456789abcdef0123456789abcdef"},
+			"X-Request-Id":     {"req_1"},
+		},
+		Body: []byte("<html>non-json</html>"),
+	}
+	if got := r3.RequestId(); got != "0123456789abcdef0123456789abcdef" {
+		t.Fatalf("RequestId() = %q, want 32-hex acs id", got)
+	}
+
+	// Multi-env prefixes & UUID
+	for _, valid := range []string{
+		"req_prod_01",
+		"reqpre_pre_02",
+		"reqdaily_daily_03",
+		"reqzdaily_zdaily_04",
+		"550e8400-e29b-41d4-a716-446655440000",
+	} {
+		r := &HttpResponse{Headers: map[string][]string{"X-IDaaS-Request-Id": {valid}}}
+		if got := r.RequestId(); got != valid {
+			t.Fatalf("RequestId(%q) = %q", valid, got)
+		}
+	}
+
+	// Invalid requestId values discarded (and fall back to valid header if body invalid)
+	rFallback := &HttpResponse{
+		Body:    []byte(`{"request_id":"invalid request id with spaces"}`),
+		Headers: map[string][]string{"X-IDaaS-Request-Id": {"reqdaily_fallback_ok"}},
+	}
+	if got := rFallback.RequestId(); got != "reqdaily_fallback_ok" {
+		t.Fatalf("invalid body request_id should fall back to valid header, got %q", got)
+	}
+
+	for _, invalid := range []string{"-leading-dash", ".leading-dot", "has space", "bad\nnewline"} {
+		r := &HttpResponse{Headers: map[string][]string{"X-IDaaS-Request-Id": {invalid}}}
+		if got := r.RequestId(); got != "" {
+			t.Fatalf("expected invalid requestId %q to be discarded, got %q", invalid, got)
+		}
 	}
 }

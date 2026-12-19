@@ -3,6 +3,8 @@ package errors
 import (
 	stderrors "errors"
 	"reflect"
+
+	"github.com/cloud-idaas/idaas-go-core-sdk/internal/transport"
 )
 
 // IDaaSError 所有 SDK 错误的基础接口。
@@ -186,6 +188,9 @@ func requestIdFromChain(err error) string {
 			visited[ptr] = true
 		}
 
+		if _, protected := e.(transport.Cause); protected {
+			return ""
+		}
 		// SDK 类型：直接读取 requestId 字段，跳过 RequestId() 方法调用。
 		if id, isSDK := extractRequestIdDirect(e); isSDK {
 			if id != "" {

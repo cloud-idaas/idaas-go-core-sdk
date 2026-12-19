@@ -187,19 +187,28 @@ func TestTokenCacheReusesEarlierAbsoluteExpiry(t *testing.T) {
 }
 
 func TestOAuthServerErrorFormattingOmitsDiagnostics(t *testing.T) {
-	for _, code := range []string{"server_error", diagnosticMarker} {
-		t.Run(code, func(t *testing.T) {
-			client := &expiryHTTPClient{errorCode: code}
+	const unboundedCode = "synthetic sensitive diagnostic"
+	for _, tc := range []struct {
+		code     string
+		wantCode string
+	}{
+		{"server_error", "server_error"},
+		{"UnauthorizedOperation", "UnauthorizedOperation"},
+		{unboundedCode, constants.OAuth2Failed},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			client := &expiryHTTPClient{errorCode: tc.code}
 			_, err := oauth2.NewOAuth2TokenUtil(client).GetTokenByClientCredentials(
 				"https://example.test/token", "example", "synthetic-secret", "api://example.test|read")
 			var serverError *sdkerrors.ServerError
-			if !errors.As(err, &serverError) || serverError.ErrorCode() != code {
-				t.Fatal("expected ServerError with explicit diagnostic code preserved")
+			if !errors.As(err, &serverError) || serverError.ErrorCode() != tc.wantCode {
+				t.Fatalf("expected ServerError with code %q, got %v", tc.wantCode, err)
 			}
 			for _, value := range []interface{}{serverError, *serverError} {
 				for _, format := range []string{"%v", "%+v", "%#v"} {
-					if strings.Contains(fmt.Sprintf(format, value), diagnosticMarker) {
-						t.Errorf("%T %s exposed upstream diagnostics", value, format)
+					formatted := fmt.Sprintf(format, value)
+					if strings.Contains(formatted, diagnosticMarker) || strings.Contains(formatted, unboundedCode) {
+						t.Errorf("%T %s exposed upstream diagnostics: %s", value, format, formatted)
 					}
 				}
 			}

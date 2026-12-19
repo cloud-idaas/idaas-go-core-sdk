@@ -2,6 +2,10 @@ package factory
 
 import (
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/binary"
+	"math"
+	mathrand "math/rand"
 	"sync"
 	"time"
 
@@ -13,28 +17,33 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/http"
 	"github.com/cloud-idaas/idaas-go-core-sdk/internal/implementation"
 	"github.com/cloud-idaas/idaas-go-core-sdk/internal/implementation/authentication"
+	internalretry "github.com/cloud-idaas/idaas-go-core-sdk/internal/retry"
+	"github.com/cloud-idaas/idaas-go-core-sdk/internal/tokenrefresh"
 	"github.com/cloud-idaas/idaas-go-core-sdk/logger"
 	"github.com/cloud-idaas/idaas-go-core-sdk/provider"
+	"github.com/cloud-idaas/idaas-go-core-sdk/retry"
 	"github.com/cloud-idaas/idaas-go-core-sdk/util"
 )
 
 // IDaaSCredentialProviderFactory 凭证提供者工厂，按 canonicalScope 维度注册并缓存 provider。
 type IDaaSCredentialProviderFactory struct {
-	mu                  sync.RWMutex
-	initialized         bool
-	initialization      *initializationCall
-	creating            map[string]*providerCreation
-	oidcSource          provider.OidcTokenProvider
-	pkcs7Source         provider.Pkcs7AttestedDocumentProvider
-	sourceTimeout       time.Duration
-	humanSource         *authentication.HumanFederatedOidcTokenProvider
-	metadataOwner       *implementation.DefaultMetadataSourceOwner
-	config              *config.IDaaSClientConfig
-	resolvedProxyConfig *config.ProxyConfiguration
-	httpClient          http.HttpClient
-	ownedHTTPClient     http.ResourceCloser
-	pluginHTTPClient    *http.DefaultHttpClient
-	pluginHTTPError     error
+	mu                   sync.RWMutex
+	initialized          bool
+	initialization       *initializationCall
+	creating             map[string]*providerCreation
+	scopeLimits          map[string]scopeLimit
+	oidcSource           provider.OidcTokenProvider
+	pkcs7Source          provider.Pkcs7AttestedDocumentProvider
+	sourceTimeout        time.Duration
+	humanSource          *authentication.HumanFederatedOidcTokenProvider
+	customHumanAuthority *tokenrefresh.Authority
+	metadataOwner        *implementation.DefaultMetadataSourceOwner
+	config               *config.IDaaSClientConfig
+	resolvedProxyConfig  *config.ProxyConfiguration
+	httpClient           http.HttpClient
+	ownedHTTPClient      http.ResourceCloser
+	pluginHTTPClient     *http.DefaultHttpClient
+	pluginHTTPError      error
 	// httpClientOverride 允许外部注入自定义 HTTP client。
 	// Initialize 时若已设置则跳过内部创建，直接使用注入的实例。
 	httpClientOverride http.HttpClient
@@ -89,6 +98,11 @@ type IDaaSCredentialProviderFactory struct {
 	// 防止 listener 回调阻塞时 goroutine 无限堆积耗尽宿主资源。
 	eventQueue chan eventTask
 	eventOnce  sync.Once
+
+	// 测试可注入钩子，用于零延迟验证初始化预热退避重试。
+	warmupSleeper      func(context.Context, time.Duration) error
+	warmupRandom       func() float64
+	warmupMonotonicNow func() time.Duration
 }
 
 var (
@@ -305,6 +319,7 @@ func (f *IDaaSCredentialProviderFactory) InitializeWithProxy(cfg *config.IDaaSCl
 	f.providers = make(map[string]provider.IDaaSCredentialProvider)
 	f.exchangeProviders = make(map[string]provider.IDaaSTokenExchangeCredentialProvider)
 	f.creating = make(map[string]*providerCreation)
+	f.scopeLimits = nil
 	f.baseCtx, f.baseCancel = context.WithCancel(context.Background())
 	f.metadataOwner = implementation.NewDefaultMetadataSourceOwner(cfg, httpClient, f.baseCtx)
 	f.initGeneration++
@@ -315,7 +330,7 @@ func (f *IDaaSCredentialProviderFactory) InitializeWithProxy(cfg *config.IDaaSCl
 	// Federated HUMAN warms the target application just like CLIENT. The legacy
 	// standalone HUMAN entry remains lazy for compatibility.
 	if cfg.AuthnConfiguration.IdentityType != enums.AuthenticationIdentityHuman || cfg.AuthnConfiguration.AuthnMethod == enums.TokenAuthnMethodOidc {
-		if _, err := f.acquireCredentialProvider(cfg.Scope, true); err != nil {
+		if err := f.warmDefaultCredentialProviderWithRetry(cfg.Scope, myGen, call); err != nil {
 			f.failInitialization(myGen)
 			return err
 		}
@@ -370,6 +385,7 @@ func (f *IDaaSCredentialProviderFactory) Reset() {
 	f.initialization = nil
 	f.creating = make(map[string]*providerCreation)
 	f.oidcSource, f.pkcs7Source, f.sourceTimeout = nil, nil, 0
+	f.customHumanAuthority = nil
 	if !implementation.HasLegacyPluginInvocations() {
 		f.config = nil
 	}
@@ -378,6 +394,10 @@ func (f *IDaaSCredentialProviderFactory) Reset() {
 	f.ownedHTTPClient, f.pluginHTTPClient = nil, nil
 	f.pluginHTTPError = nil
 	f.httpClientOverride = nil
+	f.warmupSleeper = nil
+	f.warmupRandom = nil
+	f.warmupMonotonicNow = nil
+	f.scopeLimits = nil
 	f.providers = make(map[string]provider.IDaaSCredentialProvider)
 	f.exchangeProviders = make(map[string]provider.IDaaSTokenExchangeCredentialProvider)
 	// Invalidate listener tasks before allowing the next initialization to start.
@@ -502,6 +522,13 @@ func (f *IDaaSCredentialProviderFactory) acquireCredentialProvider(scope string,
 		f.mu.Unlock()
 		return existing, nil
 	}
+	if limit, ok := f.scopeLimits[key]; ok {
+		if f.scopeNow() < limit.until {
+			f.mu.Unlock()
+			return nil, limit.failure()
+		}
+		delete(f.scopeLimits, key)
+	}
 	if f.creating == nil {
 		f.creating = make(map[string]*providerCreation)
 	}
@@ -524,6 +551,10 @@ func (f *IDaaSCredentialProviderFactory) acquireCredentialProvider(scope string,
 	pluginHTTPClient, pluginHTTPError := f.pluginHTTPClient, f.pluginHTTPError
 	oidcSource, pkcs7Source, sourceTimeout := f.oidcSource, f.pkcs7Source, f.sourceTimeout
 	metadataOwner := f.metadataOwner
+	if identityType == enums.AuthenticationIdentityHuman && oidcSource != nil && f.customHumanAuthority == nil {
+		f.customHumanAuthority = new(tokenrefresh.Authority)
+	}
+	authority := f.customHumanAuthority
 	f.mu.Unlock()
 	var created provider.IDaaSCredentialProvider
 	var err error
@@ -534,6 +565,9 @@ func (f *IDaaSCredentialProviderFactory) acquireCredentialProvider(scope string,
 		machine := implementation.NewIDaaSMachineCredentialProviderForScope(cfg, scope, effectiveStaleValueBehavior(cfg), client)
 		machine.WithCredentialSources(oidcSource, pkcs7Source, sourceTimeout).WithLifecycleContext(baseCtx)
 		machine.WithDefaultMetadataSource(metadataOwner)
+		if identityType == enums.AuthenticationIdentityHuman {
+			machine.WithHumanAuthority(authority)
+		}
 		if pluginHTTPClient != nil && pluginHTTPClient.RequireVerifiedTLS() == nil {
 			machine.WithPluginHTTPClient(pluginHTTPClient, nil)
 		} else if pluginHTTPError != nil {
@@ -545,9 +579,16 @@ func (f *IDaaSCredentialProviderFactory) acquireCredentialProvider(scope string,
 		_, err = created.GetCredentialWithContext(ctx)
 		cancel()
 	}
+	// Never retain a failed provider or expose a plugin error to future lookups.
+	var limit scopeLimit
+	if err != nil && !initializing && scope != cfg.Scope {
+		limit = newScopeLimit(err)
+	}
 	f.mu.Lock()
 	if f.initGeneration != generation || f.config != cfg {
 		err = factoryNotReady()
+	} else if limit.until != 0 {
+		f.rememberScopeLimit(key, limit)
 	}
 	if err == nil {
 		f.providers[key] = created
@@ -792,4 +833,142 @@ func (f *IDaaSCredentialProviderFactory) GetProxyConfig() *config.ProxyConfigura
 // Derived contexts preserve the binding. A missing binding returns nil, nil.
 func (f *IDaaSCredentialProviderFactory) GetPluginHTTPClient(ctx context.Context) (http.HttpClient, error) {
 	return implementation.PluginHTTPClient(ctx)
+}
+
+var (
+	warmupRetryBases    = [3]time.Duration{500 * time.Millisecond, 1000 * time.Millisecond, 2000 * time.Millisecond}
+	warmupSeededRand    *mathrand.Rand
+	warmupSeededRandMux sync.Mutex
+)
+
+const warmupMaxRetryAfter = 5 * time.Second
+
+func init() {
+	seed := time.Now().UnixNano()
+	var buf [8]byte
+	if _, err := cryptorand.Read(buf[:]); err == nil {
+		seed = int64(binary.LittleEndian.Uint64(buf[:]))
+	}
+	warmupSeededRand = mathrand.New(mathrand.NewSource(seed))
+}
+
+func sampleWarmupUnit(override func() float64) float64 {
+	var v float64
+	if override != nil {
+		v = override()
+	} else {
+		warmupSeededRandMux.Lock()
+		v = warmupSeededRand.Float64()
+		warmupSeededRandMux.Unlock()
+	}
+	if math.IsNaN(v) || v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+func sleepWarmup(ctx context.Context, delay time.Duration, sleeper func(context.Context, time.Duration) error) error {
+	if sleeper != nil {
+		return sleeper(ctx, delay)
+	}
+	if delay <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (f *IDaaSCredentialProviderFactory) warmDefaultCredentialProviderWithRetry(
+	scope string,
+	myGen uint64,
+	call *initializationCall,
+) error {
+	for attempt := 0; ; attempt++ {
+		_, err := f.acquireCredentialProvider(scope, true)
+		if err == nil {
+			return nil
+		}
+		if attempt >= len(warmupRetryBases) || !errors.IsRetryable(err) || implementation.HasLegacyPluginInvocations() {
+			return err
+		}
+
+		f.mu.Lock()
+		if f.initGeneration != myGen || f.initialization != call || f.baseCtx == nil || f.baseCtx.Err() != nil {
+			f.mu.Unlock()
+			return err
+		}
+		baseCtx := f.baseCtx
+		log := f.loggerOverride
+		sleeper := f.warmupSleeper
+		randFn := f.warmupRandom
+		monoFn := f.warmupMonotonicNow
+		metaOwner := f.metadataOwner
+		oldHuman := f.humanSource
+		f.humanSource = nil
+		f.mu.Unlock()
+
+		nowMono := internalretry.MonotonicNow()
+		if monoFn != nil {
+			nowMono = monoFn()
+		}
+		var retryAfter time.Duration
+		hasRetryAfter := false
+		if notBefore, ok := retry.FromError(err).NotBefore(); ok {
+			hasRetryAfter = true
+			if notBefore > nowMono {
+				retryAfter = notBefore - nowMono
+			}
+		}
+		if hasRetryAfter && retryAfter > warmupMaxRetryAfter {
+			if oldHuman != nil {
+				closeProviderIfCloser(oldHuman)
+			}
+			return err
+		}
+
+		if oldHuman != nil {
+			closeProviderIfCloser(oldHuman)
+		}
+		if metaOwner != nil {
+			metaOwner.ResetFailureCooldown()
+		}
+
+		base := warmupRetryBases[attempt]
+		half := base / 2
+		delay := half + time.Duration(math.Round(float64(base-half)*sampleWarmupUnit(randFn)))
+		if hasRetryAfter && retryAfter > delay {
+			delay = retryAfter
+		}
+		if log == nil {
+			log = logger.Default()
+		}
+		failure := errors.Classify(err)
+		if !errors.IsBoundedErrorCode(failure.ErrorCode) {
+			failure.ErrorCode = ""
+		}
+		if !errors.IsValidRequestId(failure.RequestId) {
+			failure.RequestId = ""
+		}
+		log.Warn(baseCtx, "credential warmup failed, retrying",
+			"event", "factory.init", "attempt", attempt+1, "maxAttempts", len(warmupRetryBases)+1,
+			"errorCode", failure.ErrorCode, "requestId", failure.RequestId, "nextBackoffMs", delay.Milliseconds())
+		if sleepErr := sleepWarmup(baseCtx, delay, sleeper); sleepErr != nil {
+			f.mu.RLock()
+			superseded := f.initGeneration != myGen || f.initialization != call
+			f.mu.RUnlock()
+			if superseded {
+				return errors.NewConfigError(constants.ConcurrentOperationFailed, "factory reset during initialization", nil)
+			}
+			return err
+		}
+	}
 }

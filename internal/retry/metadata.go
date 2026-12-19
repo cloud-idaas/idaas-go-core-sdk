@@ -27,6 +27,13 @@ type Metadata struct {
 // HTTPStatus returns a visible status in 100..599, or zero if unavailable.
 func (m Metadata) HTTPStatus() int { return m.status }
 
+// EmbeddedUnauthorized preserves the original header snapshot and monotonic
+// deadline while correcting the status of an embedded POP authorization error.
+func EmbeddedUnauthorized(m Metadata) Metadata {
+	m.status = http.StatusUnauthorized
+	return m
+}
+
 // Source returns seconds or http-date for a successfully parsed hint.
 func (m Metadata) Source() string { return m.source }
 
@@ -150,24 +157,34 @@ func FromError(err error) Metadata {
 	return walk(err, 0)
 }
 
+const maxServerRetryAfter = 60 * time.Second
+
 // NextRetryAt computes one failed flight's absolute deadline. The caller decides
 // whether a failure permits server hints; pass zero Metadata for local-only
 // cooling. u and v are independent samples in [0,1]. No sleeping is performed.
 func NextRetryAt(failures uint32, completed time.Duration, metadata Metadata, u, v float64) time.Duration {
-	b := 5 * time.Second
+	b := time.Second
 	switch failures {
 	case 0, 1:
 	case 2:
-		b = 10 * time.Second
+		b = 2 * time.Second
 	case 3:
-		b = 20 * time.Second
+		b = 4 * time.Second
+	case 4:
+		b = 8 * time.Second
 	default:
-		b = 25 * time.Second
+		b = 10 * time.Second
 	}
 	u, v = unit(u), unit(v)
 	local := saturatingAdd(completed, b+ceilMillis(float64(b)*0.2*u))
-	if server, ok := metadata.NotBefore(); ok && server > local {
-		return saturatingAdd(server, ceilMillis(float64(b)*0.2*v))
+	if server, ok := metadata.NotBefore(); ok {
+		maxServer := saturatingAdd(completed, maxServerRetryAfter)
+		if server > maxServer {
+			server = maxServer
+		}
+		if server > local {
+			return saturatingAdd(server, ceilMillis(float64(b)*0.2*v))
+		}
 	}
 	return local
 }

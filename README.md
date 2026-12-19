@@ -123,7 +123,7 @@ Repeated initialization is a no-op; call `factory.Reset()` before changing confi
 | `openApiEndpoint` | Required only by plugins that call EIAM OpenAPI |
 | `developerApiEndpoint` | Optional Developer API endpoint |
 | `httpConfiguration` | Optional; `connectTimeout`/`readTimeout` are milliseconds, default 5000/10000, allowed range 2000–60000; absent or zero uses the default. See [HTTPS proxy](#https-proxy) for proxy setup. |
-| `failureMode` | In the shared-refresh waiting phase, default `LENIENT` may return a still-valid fallback. `STRICT` reports failure. Both modes reject expired tokens and invalidate an application token on a definitive HUMAN federation refusal |
+| `failureMode` | In the shared-refresh waiting phase, default `LENIENT` may return a still-valid fallback. `STRICT` reports failure. Both modes reject expired tokens and block tokens for a definitively denied HUMAN application or scope |
 | `allowInsecureEndpoint` | Defaults to `false`. CLIENT can enable explicit HTTP for local testing. HUMAN requires `false`. |
 | `httpConfiguration.unsafeIgnoreSslCert` | Defaults to `false`. CLIENT can disable certificate verification for local testing. HUMAN requires `false`. |
 
@@ -294,10 +294,38 @@ Delegation requires an explicit actor type; see [authentication and exchange](do
 | `ClientRequestCanceled` | Caller cancellation/deadline; inspect with `errors.Is` |
 | `CachedRefreshInBackoff` | Previous refresh failure and retry backoff |
 
-Refresh failures use a shared cooldown per provider: 5–6, 10–12, 20–24, then 25–30 seconds. A valid `Retry-After` on a retryable response can require a longer wait. Normal reads and credential expiration do not reset this cooldown. `WithClock` controls credential deadlines; cooldowns use a separate monotonic clock. Current-flight callback errors retain their existing identity, while subsequent cooldown diagnostics use independent sanitized snapshots.
+### Upgrading to `v0.1.3-beta.0`
 
-Use `errors.As` for typed errors and `ErrorCode()`. Raw bodies, full descriptions,
-unwrapped causes, token getters and JSON serialization may contain credentials; do not log them.
+Import `coreerrors "github.com/cloud-idaas/idaas-go-core-sdk/errors"` alongside the standard `errors` package.
+Use `coreerrors.Classify(err)` to inspect `Kind`, `StatusCode`, `ErrorCode`, `RequestId`, `IsThrottling` and `IsRetryable` through wrappers.
+For a single check, use `coreerrors.IsThrottling(err)` or `coreerrors.IsRetryable(err)`.
+
+- Update alerts that match fallback strings such as `OAuth2Error`. The SDK preserves bounded codes from `error`, `error_code`, `Code` or `code`, in that order. Valid request IDs come from the body first, then headers including `X-IDaaS-Request-Id`. Even a non-JSON response can carry a request ID.
+- Keep using `errors.As` for the protocol error. OAuth 4xx responses with a code yield `*coreerrors.OAuth2Error`, other 4xx responses can yield `*coreerrors.HttpError`, and 5xx responses yield `*coreerrors.ServerError`. A POP HTTP 200 with `code=401` and no expected payload is a 401 authentication failure.
+- Use the classification to decide whether to retry. HTTP 400 `Throttling.Api` and 403 `primary_instance_in_transition` are retryable. HTTP 500 `UnauthorizedOperation` is an authorization denial. HTTP 429 takes precedence over denial codes.
+
+#### Startup and refresh
+
+If the first request for a non-default scope fails with a valid `Retry-After`, the factory remembers the original deadline for that scope. Repeating the request before the deadline fails locally without extending the wait. Other scopes remain available.
+
+When a throttled Akless STS request qualifies for a short retry, the SDK waits for the longest of the jittered backoff, the remaining token cooldown and the server delay. If that wait exceeds the available budget, the SDK returns the failure without sending an early retry.
+
+When an error field contains an object or another unsupported type, the SDK checks the next field. For example, it can still recognize `Code: Throttling` when `error` is an object.
+
+OAuth form requests now use a sanitized summary for custom HTTP transport failures. Replace direct error comparisons and message matching with `errors.Is` or `errors.As`. The original cause may contain credentials. Do not log it.
+
+Allow time for up to four default-scope attempts during `factory.Init` warmup for CLIENT and federated HUMAN. Only throttling and transient failures qualify for retry. Local waits are 250–500, 500–1000 and 1000–2000 ms (Equal Jitter). A valid `Retry-After` can extend a wait to 5 s. Longer delays stop retries. Each retry logs a sanitized warning. Failure leaves the factory uninitialized and returns an error to the caller. Keep automatic retries off in custom HTTP clients.
+
+- Concurrent calls share a refresh. One caller timing out does not cancel it. After a failed first acquisition, another call can try immediately unless a server delay applies.
+- An ordinary renewal failure ends the round immediately and preserves the valid token. A shorter-lived replacement cannot displace it. Before `stale`, both modes may serve it. From `stale` until expiry, only `LENIENT` may fall back on failure or during cooldown. Set `failureMode` to `STRICT` to receive the error instead.
+- If a valid response expires earlier than the cached credential, both modes keep serving the eligible original. Consecutive such successes postpone the next attempt by 1, 2, 4, 8, then 10 s plus 0–20% jitter without blocking callers. Entering `stale` can bypass the prefetch interval once. A new credential, hard expiry or a failure ends this sequence. Failure cooldown and server delays apply independently.
+- After renewal or rescue failure, local cooldown uses 1, 2, 4, 8, then 10 s plus 0–20% jitter. A valid `Retry-After` on throttling or HTTP 503/429 sets a separate delay of up to 60 s. No request starts until both delays end.
+- At `ExpiresAt`, the first read resets only the local delay and failure count. Once the server permits, one caller starts a rescue refresh. Failure restarts cooldown at a 1 s base. Further reads respect it. Success resets both delays. For example, 100 ms after an HTTP 503 without `Retry-After`, a cold caller can try again, while a failed rescue still blocks requests. `WithClock` controls credential deadlines while cooldown uses a monotonic clock. Match `cache.ErrRefreshInBackoff` with `errors.Is` for sanitized cooldown diagnostics.
+
+For HUMAN federation, a timeout, throttling or failover preserves both the login and valid target tokens. A 401/403 alone does not prove revocation. Explicit denial blocks old tokens for the affected application or scope even in `LENIENT`. Other grants remain usable. If a rejected Refresh Token cannot be recovered from the same login after rotation, that login requires reauthentication. Expired or revoked tokens are never returned.
+
+Callback errors retain their original identity for the current refresh. Later cooldown diagnostics use detached, sanitized snapshots.
+Keep raw bodies, descriptions, unwrapped causes, token values and serialized credentials out of logs.
 See [error diagnostics](docs/core-parity-migration.md#error-diagnostics).
 
 ## Documentation

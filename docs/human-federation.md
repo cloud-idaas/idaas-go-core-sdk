@@ -6,7 +6,7 @@ Configure HTTPS token, device and Developer API endpoints. HUMAN initialization 
 
 Factory initialization fetches the first application token and can prompt for authorization. Open the verification page in your browser. The SDK prefers `verification_uri_complete` when present. Device authorization ends at device code expiration or 180 seconds after the initial request, whichever comes first. Polling defaults to five seconds and adds five seconds on `slow_down`. The OAuth error code `authorization_pending` keeps polling active. A plain-text HTTP 400 containing `pending` ends polling.
 
-The SDK retains the existing Refresh Token when the server omits a replacement. After a 4xx `invalid_grant`, it checks the private cache once for a rotated token from the same device login before starting device authorization. Transient failures follow the configured refresh policy.
+The SDK retains the existing Refresh Token when the server omits a replacement. If the `refresh_token` grant fails with a definitive `invalid_grant`, the SDK checks for a rotated credential from the same login. If recovery fails and the login is invalid, the SDK stops delivering all credentials tied to that login and requires fresh device authorization.
 
 The private cache is bound to the instance, human client, token endpoint, device authorization endpoint and requested human scope. The SDK can migrate an existing private cache with matching metadata. Legacy unbound caches require fresh authorization. On macOS and Linux, disk persistence requires a directory and regular file restricted to the current user, typically 0700 and 0600. Use `CLOUD_IDAAS_HUMAN_CREDENTIAL_CACHE_PATH` for a private location outside the repository. With unsafe or unsupported storage, the SDK keeps the session in memory. Use a separate cache per SDK and user.
 
@@ -14,7 +14,9 @@ Keep tokens, assertions, STS credentials and third-party response bodies out of 
 
 If your application already supplies the human OIDC assertion, set `WithOidcTokenProvider` before initializing the factory. The factory uses that source for the application exchange without starting a device login.
 
-If the authorization server definitively refuses the application exchange, the SDK discards the cached application token for that scope in both `STRICT` and `LENIENT`. For transient refresh failures, `LENIENT` can still serve a cached application token until its expiration.
+The historical `id-token-bearer` assertion type still carries the human Access Token. A failed target exchange, HTTP 401/403 or `AUTH_DENIED` alone does not invalidate a login. Explicit denial for an application blocks its old tokens. Revocation of one scope blocks only that scope for that application. Other grants and the login remain available without a new device prompt.
+
+Throttling, timeouts and failover preserve both layers of valid credentials. Both policies can serve valid tokens after a failed prefetch. From `stale` onward only `LENIENT` can fall back on failure or during cooldown. Neither mode returns expired or revoked tokens. See [refresh timing](../README.md#startup-and-refresh).
 
 ## Setup
 

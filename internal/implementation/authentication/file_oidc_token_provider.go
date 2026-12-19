@@ -108,6 +108,9 @@ func (p *FileOidcTokenProvider) GetOidcTokenWithContext(ctx context.Context) (st
 		return token, nil
 	}
 
+	if exp <= time.Now().Unix() {
+		return "", errors.NewCredentialError("ExpiredOidcToken", "projected OIDC token has expired", nil)
+	}
 	p.cachedToken = token
 	p.expiresAt = exp
 	return token, nil

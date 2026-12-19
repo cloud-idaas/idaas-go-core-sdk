@@ -5,17 +5,19 @@ import (
 
 	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
 	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
+	"github.com/cloud-idaas/idaas-go-core-sdk/retry"
 )
 
 // refreshFailureFields never formats errors, causes, or panic values. Extension
-// errors and server-provided codes are untrusted: only known codes and numeric
-// HTTP status are emitted. The original error is still returned to callers.
+// errors retain the known-code allowlist. Only SDK response snapshots can
+// contribute additional bounded wire identifiers.
 func refreshFailureFields(err error) (fields []interface{}) {
 	fields = []interface{}{"error_class", "refresh_failed", "error_code", "RefreshFailed"}
 	// Optional error methods belong to extensions too. Diagnostic extraction must
 	// neither propagate their panics nor walk a cyclic cause chain indefinitely.
 	defer func() { _ = recover() }()
 	class, code, status := "refresh_failed", "RefreshFailed", 0
+	var requestID string
 	for depth := 0; err != nil && depth < 16; depth++ {
 		switch err {
 		case context.Canceled:
@@ -27,21 +29,56 @@ func refreshFailureFields(err error) (fields []interface{}) {
 				class, code = knownRefreshCode(sdkErr.ErrorCode())
 			}
 		}
+		// Detach causes before reading identifiers. RequestId() would otherwise
+		// traverse user-supplied error chains beyond our depth limit.
+		var response interface {
+			errors.IDaaSError
+			RetryMetadata() retry.Metadata
+		}
 		switch e := err.(type) {
 		case *errors.HttpError:
-			if e != nil && e.StatusCode >= 100 && e.StatusCode <= 599 {
+			snapshot := *e
+			snapshot.Cause = nil
+			response = &snapshot
+			if e.StatusCode >= 100 && e.StatusCode <= 599 {
 				status = e.StatusCode
 			}
 		case *errors.OAuth2Error:
-			if e != nil && e.HTTPStatus >= 100 && e.HTTPStatus <= 599 {
+			snapshot := *e
+			snapshot.Cause = nil
+			response = &snapshot
+			if e.HTTPStatus >= 100 && e.HTTPStatus <= 599 {
 				status = e.HTTPStatus
 			}
 		case *errors.ServerError:
-			if e != nil && e.StatusCode >= 100 && e.StatusCode <= 599 {
+			snapshot := *e
+			snapshot.Cause = nil
+			response = &snapshot
+			if e.StatusCode >= 100 && e.StatusCode <= 599 {
 				status = e.StatusCode
+			}
+		case *errors.ClientError:
+			snapshot := *e
+			snapshot.Cause = nil
+			response = &snapshot
+		}
+		if response != nil {
+			meta := response.RetryMetadata()
+			if meta.HTTPStatus() != 0 {
+				status = meta.HTTPStatus()
+			}
+			id := response.RequestId()
+			if errors.IsValidRequestId(id) {
+				requestID = id
+			}
+			if (meta.HTTPStatus() != 0 || errors.IsValidRequestId(id)) && errors.IsBoundedErrorCode(response.ErrorCode()) {
+				code = response.ErrorCode()
 			}
 		}
 		fields = []interface{}{"error_class", class, "error_code", code}
+		if requestID != "" {
+			fields = append(fields, "request_id", requestID)
+		}
 		if status != 0 {
 			fields = append(fields, "http_status", status)
 		}

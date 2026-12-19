@@ -5,10 +5,14 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
 )
 
+// Deprecated: Preserved for legacy Wave 2 modules. New Core User-Agent builders enforce 128/512 caps internally.
 const MaxUserAgentFieldLength = 256
+
+// Deprecated: Preserved for legacy Wave 2 modules. New Core User-Agent builders enforce 128/512 caps internally.
 const MaxUserAgentLength = 2048
 
-// ValidateUserAgentConfiguration rejects control/non-ASCII bytes before HTTP.
+// ValidateUserAgentConfiguration rejects control/non-ASCII bytes and legacy 256-byte field overflows.
+// Deprecated: Preserved for legacy Wave 2 compatibility; Core HTTP builders sanitize metadata without blocking.
 func ValidateUserAgentConfiguration(h *HttpConfiguration) error {
 	if h == nil {
 		return nil
@@ -26,7 +30,8 @@ func ValidateUserAgentConfiguration(h *HttpConfiguration) error {
 	return nil
 }
 
-// ValidateUserAgentValue bounds the final header, including runtime/plugin data.
+// ValidateUserAgentValue bounds a header value against the legacy 2048-byte limit and printable ASCII bytes.
+// Deprecated: Preserved for legacy Wave 2 compatibility; Core HTTP builders enforce the 512-byte limit internally.
 func ValidateUserAgentValue(value string) error {
 	if len(value) > MaxUserAgentLength {
 		return errors.NewConfigError(constants.InvalidParameter, "User-Agent exceeds 2048 bytes", nil)

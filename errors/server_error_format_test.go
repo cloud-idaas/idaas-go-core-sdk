@@ -7,8 +7,8 @@ import (
 )
 
 func TestServerErrorFormattingPreservesSafeSummary(t *testing.T) {
-	const marker = "synthetic-private-diagnostic"
-	for _, code := range []string{"server_error", marker} {
+	const marker = "synthetic private diagnostic"
+	for _, code := range []string{"server_error", "InternalError.SystemError", marker} {
 		cause := NewOAuth2Error(503, code, marker, marker, nil)
 		err := NewServerError(code, "upstream rejected request", 503, cause)
 		for _, value := range []interface{}{err, *err} {

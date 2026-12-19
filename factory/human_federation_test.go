@@ -18,6 +18,7 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
 	"github.com/cloud-idaas/idaas-go-core-sdk/http"
 	"github.com/cloud-idaas/idaas-go-core-sdk/internal/implementation"
+	"github.com/cloud-idaas/idaas-go-core-sdk/internal/tokenrefresh"
 	"github.com/cloud-idaas/idaas-go-core-sdk/provider"
 )
 
@@ -45,13 +46,13 @@ func (c *humanFederationHTTP) ExecuteContext(ctx context.Context, r *domain.Http
 	defer c.mu.Unlock()
 	c.forms = append(c.forms, form)
 	c.paths = append(c.paths, r.URL)
-	body := `{"access_token":"synthetic-human","token_type":"Bearer","expires_in":3600,"refresh_token":"synthetic-refresh"}`
+	body := `{"id_token":"synthetic-id","access_token":"synthetic-human","token_type":"Bearer","expires_in":3600,"refresh_token":"synthetic-refresh"}`
 	switch {
 	case r.URL == "https://login.invalid/device":
 		body = `{"device_code":"synthetic-device","user_code":"TEST","verification_uri":"https://login.invalid/verify","expires_in":600,"interval":1}`
 	case form.Get("grant_type") == "client_credentials":
 		if c.reject {
-			return &domain.HttpResponse{StatusCode: 400, Body: []byte(`{"error":"unauthorized_client"}`)}, nil
+			return &domain.HttpResponse{StatusCode: 403, Body: []byte(`{"error":"application_disabled"}`)}, nil
 		}
 		if c.machineUnavailable {
 			return &domain.HttpResponse{StatusCode: 503, Body: []byte(`{"error":"temporarily_unavailable"}`)}, nil
@@ -178,6 +179,7 @@ func TestHumanFederationFactoryUsesSeparateClientsAndScopes(t *testing.T) {
 		} else if form.Get("grant_type") == "client_credentials" {
 			machine++
 			if form.Get("client_id") != "machine-client" || form.Get("client_assertion") != "synthetic-human" ||
+				form.Get("client_assertion_type") != "urn:cloud:idaas:params:oauth:client-assertion-type:id-token-bearer" ||
 				form.Get("application_federated_credential_name") != "human-federation" {
 				t.Fatal("incorrect federation authentication")
 			}
@@ -265,7 +267,7 @@ func TestHumanFederationRefreshFailurePolicy(t *testing.T) {
 			atomic.StoreInt64(&clock.nanos, now.Add(3560*time.Second).UnixNano())
 			for i := 0; i < 2; i++ {
 				got, err := p.GetCredential()
-				if tc.deny && (got != nil || !errors.HasCode(err, "unauthorized_client")) {
+				if tc.deny && (got != nil || !errors.HasCode(err, "application_disabled")) {
 					t.Fatalf("attempt %d did not surface refusal without a credential: %v", i, err)
 				}
 				if !tc.deny && (err != nil || got == nil || got.GetAccessToken() != warmed.GetAccessToken()) {
@@ -342,5 +344,77 @@ func TestPureHumanFactoryAcceptsOAuthScopes(t *testing.T) {
 	}
 	if _, err := f.GetIDaaSCredentialProviderByScope("scope\\"); err == nil {
 		t.Fatal("invalid human scope accepted")
+	}
+}
+
+func TestHumanFederationAuthorizationIsolation(t *testing.T) {
+	for _, tc := range []struct {
+		status                 int
+		code                   string
+		revokeApp, revokeScope bool
+	}{
+		{403, "application_disabled", true, true},
+		{404, "scope_not_found", false, true},
+		{403, "primary_instance_in_transition", false, false},
+		{403, "backup_instance_not_accessible", false, false},
+		{429, "access_denied", false, false},
+		{401, "access_denied", false, false},
+		{400, "unauthorized_client", false, false},
+		{0, "timeout", false, false},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			now := time.Now()
+			clock := &humanFederationTestClock{nanos: now.UnixNano()}
+			previous := cache.GetClock()
+			cache.SetClock(clock)
+			defer cache.SetClock(previous)
+			login := new(tokenrefresh.Authority)
+			source := &federationOIDCSource{}
+			denied := false
+			wire := &warmupSequenceHTTPClient{respond: func(n int32) (*domain.HttpResponse, error) {
+				if denied {
+					if tc.status == 0 {
+						return nil, context.DeadlineExceeded
+					}
+					return &domain.HttpResponse{StatusCode: tc.status, Body: []byte(`{"error":"` + tc.code + `"}`)}, nil
+				}
+				ttl := 36000
+				if n == 1 {
+					ttl = 3600
+				}
+				return &domain.HttpResponse{StatusCode: 200, Body: []byte(fmt.Sprintf(`{"access_token":"target-%d","token_type":"Bearer","expires_in":%d}`, n, ttl))}, nil
+			}}
+			build := func(client, scope string) *implementation.IDaaSMachineCredentialProvider {
+				cfg := humanFederationConfig()
+				cfg.ClientId = client
+				cfg.FailureMode = enums.FailureModeLenient
+				p := implementation.NewIDaaSMachineCredentialProviderForScope(cfg, scope, enums.StaleValueBehaviorRefresh, wire).
+					WithHumanAuthority(login).WithCredentialSources(source, nil, time.Minute)
+				if _, err := p.GetCredential(); err != nil {
+					t.Fatal(err)
+				}
+				return p
+			}
+			ax, ay, bx := build("A", "pam|X"), build("A", "pam|Y"), build("B", "pam|X")
+			denied = true
+			atomic.StoreInt64(&clock.nanos, now.Add(3550*time.Second).UnixNano())
+			check := func(p *implementation.IDaaSMachineCredentialProvider, rejected bool, expected string) {
+				v, err := p.GetCredential()
+				if rejected && (err == nil || v != nil) {
+					t.Errorf("revoked %s was served", expected)
+				}
+				if !rejected && (err != nil || v == nil || v.GetAccessToken() != expected) {
+					t.Errorf("%s unexpectedly unavailable: %v", expected, err)
+				}
+			}
+			check(ax, tc.revokeScope, "target-1")
+			check(ax, tc.revokeScope, "target-1")
+			check(ay, tc.revokeApp, "target-2")
+			check(bx, false, "target-3")
+			login.RevokeLogin()
+			check(bx, true, "target-3")
+			check(ay, true, "target-2")
+			check(ax, true, "target-1")
+		})
 	}
 }

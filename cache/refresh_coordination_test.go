@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,9 +56,9 @@ func TestRenewalOptionalHTTPProjectionRespectsServerDeadline_GR15(t *testing.T) 
 			mono := &renewalClock{}
 			controlRenewal(s, mono, 0)
 			_, _ = s.Get()
-			want := 5 * time.Second
+			want := time.Second
 			if status == 503 && !missing {
-				want = 120 * time.Second
+				want = 60 * time.Second
 			}
 			if s.retryAt != want {
 				t.Fatalf("status=%d/missing=%v: retryAt=%v want=%v", status, missing, s.retryAt, want)
@@ -170,6 +171,10 @@ func TestRenewalFailureCooldownCannotBeBypassed(t *testing.T) {
 				return nil, errors.New("synthetic failure")
 			}, enums.StaleValueBehaviorRefresh).WithClock(wall)
 			controlRenewal(s, mono, 0)
+			if phase == "stale" {
+				// Only credential suppliers bypass a local failure delay at expiry.
+				s.WithColdStartThrottlingRetry(true)
+			}
 			if phase != "miss" {
 				s.cachedResult = renewalResult("old", base.Add(-150*time.Second))
 				if phase == "expired" {
@@ -178,7 +183,7 @@ func TestRenewalFailureCooldownCannotBeBypassed(t *testing.T) {
 			}
 			gen, rev := s.generation, s.successRevision
 			_, _ = s.Get()
-			if s.retryAt != 5*time.Second || s.consecutiveFailures != 1 {
+			if s.retryAt != time.Second || s.consecutiveFailures != 1 {
 				t.Fatal(s.retryAt, s.consecutiveFailures)
 			}
 			q := &queuedPrefetch{}
@@ -186,7 +191,30 @@ func TestRenewalFailureCooldownCannotBeBypassed(t *testing.T) {
 			for i := 0; i < 16; i++ {
 				s.triggerAsyncRefreshFor(gen, rev)
 			}
-			wall.Advance(24 * time.Hour) // Expiry-clock movement cannot end cooling.
+			if phase == "stale" {
+				// Before crossing ExpiresAt (base + 30s), wall movement cannot bypass cooldown.
+				wall.Advance(10 * time.Second)
+				for i := 0; i < 16; i++ {
+					_, _ = s.Get()
+					q.callbacks[i]()
+				}
+				if atomic.LoadInt32(&calls) != 1 {
+					t.Fatal("pre-expiry cooldown bypass")
+				}
+				// Crossing hard ExpiresAt permits exactly one rescue attempt; after that
+				// rescue fails post-expiry, cooldown holds for subsequent calls.
+				close(release)
+				wall.Advance(24 * time.Hour)
+				for i := 0; i < 16; i++ {
+					_, _ = s.Get()
+					q.callbacks[i]()
+				}
+				if atomic.LoadInt32(&calls) != 2 || s.consecutiveFailures != 1 || s.retryAt != time.Second {
+					t.Fatal("expected exactly one rescue attempt on hard expiry crossing", calls, s.consecutiveFailures, s.retryAt)
+				}
+				return
+			}
+			wall.Advance(24 * time.Hour) // Post-expiry/miss cooling cannot be bypassed by wall-clock movement.
 			for i := 0; i < 16; i++ {
 				_, _ = s.Get()
 				q.callbacks[i]()
@@ -194,7 +222,7 @@ func TestRenewalFailureCooldownCannotBeBypassed(t *testing.T) {
 			if atomic.LoadInt32(&calls) != 1 {
 				t.Fatal("cooldown bypass")
 			}
-			mono.set(5 * time.Second)
+			mono.set(time.Second)
 			var wg sync.WaitGroup
 			for i := 0; i < 64; i++ {
 				wg.Add(1)
@@ -203,7 +231,7 @@ func TestRenewalFailureCooldownCannotBeBypassed(t *testing.T) {
 			<-started
 			close(release)
 			wg.Wait()
-			if atomic.LoadInt32(&calls) != 2 || s.consecutiveFailures != 2 || s.retryAt != 15*time.Second {
+			if atomic.LoadInt32(&calls) != 2 || s.consecutiveFailures != 2 || s.retryAt != 3*time.Second {
 				t.Fatal(calls, s.consecutiveFailures, s.retryAt)
 			}
 		})
@@ -222,7 +250,7 @@ func TestRenewalCooldownStepsAndSuccessReset(t *testing.T) {
 				return nil, errors.New("synthetic failure")
 			}, enums.StaleValueBehaviorBlock)
 			controlRenewal(s, mono, u)
-			steps := []time.Duration{5, 10, 20, 25, 25}
+			steps := []time.Duration{1, 2, 4, 8, 10, 10}
 			for _, seconds := range steps {
 				at := mono.now()
 				_, _ = s.Get()
@@ -232,7 +260,7 @@ func TestRenewalCooldownStepsAndSuccessReset(t *testing.T) {
 				}
 				mono.set(want)
 			}
-			if s.consecutiveFailures != 4 {
+			if s.consecutiveFailures != 5 {
 				t.Fatal("failure count must saturate")
 			}
 			ok = true
@@ -246,7 +274,7 @@ func TestRenewalCooldownStepsAndSuccessReset(t *testing.T) {
 			ok = false
 			at := mono.now()
 			_, _ = s.Get()
-			if s.consecutiveFailures != 1 || s.retryAt-at != time.Duration(5+u)*time.Second {
+			if s.consecutiveFailures != 1 || s.retryAt-at != time.Duration(1000+200*u)*time.Millisecond {
 				t.Fatal("new failure did not restart first step")
 			}
 		})
@@ -392,9 +420,9 @@ func TestRenewalSafeHintSnapshotAndServerCooldown(t *testing.T) {
 		s := NewCachedResultSupplier(func(context.Context) (*RefreshResult[string], error) { return nil, failure }, enums.StaleValueBehaviorBlock).WithSafeBackoffDiagnostics()
 		controlRenewal(s, mono, 1)
 		_, _ = s.Get()
-		want := 121 * time.Second
+		want := 60*time.Second + 200*time.Millisecond
 		if status == 403 {
-			want = 6 * time.Second
+			want = 1200 * time.Millisecond
 		}
 		if s.retryAt != want {
 			t.Fatal(s.retryAt, want)
@@ -422,7 +450,7 @@ func TestRenewalExpiredResponsesDoNotResetFailures(t *testing.T) {
 		return &RefreshResult[string]{Value: "expired", ExpiresAt: base}, nil
 	}, enums.StaleValueBehaviorBlock).WithClock(NewMockClock(base))
 	controlRenewal(s, mono, 0)
-	for i, want := range []time.Duration{5 * time.Second, 15 * time.Second} {
+	for i, want := range []time.Duration{time.Second, 3 * time.Second} {
 		if result, err := s.Get(); result != nil || !sdkerrors.HasCode(err, constants.InvalidExpiresAt) {
 			t.Fatal(result, err)
 		}
@@ -477,12 +505,12 @@ func TestRenewalIndependentServerJitterIsSampledOnce(t *testing.T) {
 		for n := 0; n < 3; n++ {
 			_, _ = s.Get()
 		}
-		if samples != 2 || s.retryAt != at || at < 120*time.Second || at > 121*time.Second {
+		if samples != 2 || s.retryAt != at || at < 60*time.Second || at > 60*time.Second+200*time.Millisecond {
 			t.Fatal("server jitter was resampled or out of bounds", samples, s.retryAt)
 		}
 		deadlines[at] = true
 	}
-	if len(deadlines) != 80 || !deadlines[120*time.Second] || !deadlines[121*time.Second] {
+	if len(deadlines) != 80 || !deadlines[60*time.Second] || !deadlines[60*time.Second+200*time.Millisecond] {
 		t.Fatal("independent provider jitter did not disperse", len(deadlines))
 	}
 }
@@ -503,7 +531,7 @@ func TestRenewalGenericWorkerBudgetRejectsLateSuccess(t *testing.T) {
 			if result, err := s.Get(); result != nil || !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatal("expired worker budget delivered late success", result, err)
 			}
-			if s.cachedResult != nil || s.successRevision != 0 || s.consecutiveFailures != 1 || s.retryAt != 5*time.Second {
+			if s.cachedResult != nil || s.successRevision != 0 || s.consecutiveFailures != 1 || s.retryAt != time.Second {
 				t.Fatal("expired worker budget cleared failure state", s.cachedResult, s.successRevision, s.consecutiveFailures, s.retryAt)
 			}
 			if result, err := s.Get(); result != nil || err != ErrRefreshInBackoff || atomic.LoadInt32(&calls) != 1 {
@@ -529,12 +557,164 @@ func TestRenewalWorkerBudgetRetainsReceivedServerDeadline(t *testing.T) {
 		}
 		controlRenewal(s, mono, 0)
 		result, err := s.Get()
-		if result != nil || !errors.Is(err, context.DeadlineExceeded) || retry.FromError(err) != metadata || s.retryAt != 120*time.Second {
+		if result != nil || !errors.Is(err, context.DeadlineExceeded) || retry.FromError(err) != metadata || s.retryAt != 60*time.Second {
 			t.Fatal("budget expiry lost received server deadline", result, err, s.retryAt)
 		}
-		mono.set(119 * time.Second)
+		mono.set(59 * time.Second)
 		if result, err := s.Get(); result != nil || err != ErrRefreshInBackoff || atomic.LoadInt32(&calls) != 1 {
 			t.Fatal("budget expiry retried before server deadline", result, err, calls)
 		}
+	}
+}
+
+func TestNestedTokenCooldownSchedulesFirstRealSTSRetry(t *testing.T) {
+	const ms = time.Millisecond
+	for _, tc := range []struct {
+		name, hint           string
+		prior, elapsed, want time.Duration
+	}{
+		{"local only", "", 0, 0, 1200 * ms},
+		{"early wake", "", 0, 0, 1200 * ms},
+		{"local longer", "1", 0, 0, 1200 * ms},
+		{"server longer", "2", 0, 0, 2000 * ms},
+		{"already cooling", "1", 100 * ms, 0, 1100 * ms},
+		{"local jitter longer", "", 1150 * ms, 0, 150 * ms},
+		{"past sleep budget", "3", 0, 0, 0},
+		{"at soft boundary", "", 0, 2300 * ms, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := time.Unix(1700000000, 0)
+			wall, mono := NewMockClock(base), &renewalClock{}
+			var tokenCalls, stsCalls int
+			var waits []time.Duration
+			token := NewCachedResultSupplier(func(context.Context) (*RefreshResult[string], error) {
+				tokenCalls++
+				if tokenCalls == 1 {
+					mono.set(tc.elapsed)
+					metadata := internalretry.Parse(429, map[string][]string{"Retry-After": {tc.hint}}, base, mono.now())
+					return nil, sdkerrors.WithRetryMetadata(sdkerrors.NewOAuth2Error(429, "VendorLimit", "", "", nil), metadata)
+				}
+				return renewalResult("new token", base), nil
+			}, enums.StaleValueBehaviorRefresh).WithClock(wall).WithTokenPolicy(enums.FailureModeLenient).WithSafeBackoffDiagnostics()
+			controlRenewal(token, mono, 1)
+			token.cachedResult = renewalResult("expired", base.Add(-3*time.Minute))
+			if tc.prior != 0 {
+				_, first := token.Get()
+				mono.set(tc.prior)
+				for i := 0; i < 2; i++ {
+					if _, err := token.Get(); !errors.Is(err, ErrRefreshInBackoff) || retry.FromError(err) != retry.FromError(first) {
+						t.Fatalf("read changed the original deadline: %v", err)
+					}
+				}
+			}
+			sts := NewCachedResultSupplier(func(ctx context.Context) (*RefreshResult[string], error) {
+				stsCalls++
+				v, err := token.GetWithContext(ctx)
+				if err != nil {
+					return nil, sdkerrors.NewCredentialError("OidcTokenError", "failed", err)
+				}
+				if v.Value != "new token" {
+					return nil, errors.New("expired token delivered")
+				}
+				return renewalResult("sts", base), nil
+			}, enums.StaleValueBehaviorBlock).WithClock(wall).WithColdStartThrottlingRetry(true).WithRetrySleeper(func(_ context.Context, d time.Duration) error {
+				waits = append(waits, d)
+				if tc.name == "early wake" {
+					d -= ms
+				}
+				mono.set(mono.now() + d)
+				return nil
+			})
+			controlRenewal(sts, mono, 0)
+			got, err := sts.Get()
+			switch {
+			case tc.name == "early wake":
+				if got != nil || !sdkerrors.IsThrottling(err) || stsCalls != 1 || tokenCalls != 1 || len(waits) != 1 || waits[0] != tc.want {
+					t.Fatalf("early wake consumed a retry: %v %v %v", got, err, waits)
+				}
+			case tc.want == 0:
+				if got != nil || !sdkerrors.IsThrottling(err) || stsCalls != 1 || tokenCalls != 1 || len(waits) != 0 {
+					t.Fatalf("budget exhausted: %v %v %v", got, err, waits)
+				}
+			case err != nil || got.Value != "sts" || stsCalls != 2 || tokenCalls != 2 || len(waits) != 1 || waits[0] != tc.want:
+				t.Fatalf("err=%v tokenCalls=%d stsCalls=%d waits=%v", err, tokenCalls, stsCalls, waits)
+			}
+		})
+	}
+}
+
+func TestRefreshWireDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		code, id, wantCode string
+		wantID             interface{}
+	}{
+		{"APIGW.0308", "reqpre_example", "APIGW.0308", "reqpre_example"},
+		{"Throttling.Api", "bad id", "Throttling.Api", nil},
+		{"invalid " + diagnosticSecret, "bad id", "RefreshFailed", nil},
+	} {
+		inner := sdkerrors.NewOAuth2Error(429, tc.code, diagnosticSecret, diagnosticToken, nil).WithRequestId(tc.id)
+		err := sdkerrors.WithRetryMetadata(inner, retry.Snapshot(429, nil))
+		wrapper := sdkerrors.NewCacheError("RefreshInBackoff", "safe", err)
+		fields := refreshFailureFields(wrapper)
+		assertSafeDiagnosticText(t, fmt.Sprint(fields))
+		got := diagnosticFieldMap(fields)
+		if got["error_code"] != tc.wantCode || got["request_id"] != tc.wantID || got["http_status"] != 429 {
+			t.Errorf("unexpected diagnostics %v", fields)
+		}
+	}
+}
+
+func TestNestedServerDeadlineIsCappedOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		entry time.Duration
+	}{
+		{"enough budget", 59 * time.Second},
+		{"insufficient budget", 10 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := time.Unix(1700000000, 0)
+			wall, mono := NewMockClock(base), &renewalClock{}
+			metadata := internalretry.Parse(429, map[string][]string{"Retry-After": {"120"}}, base, 0)
+			var tokenCalls, stsCalls int
+			var waits []time.Duration
+			token := NewCachedResultSupplier(func(context.Context) (*RefreshResult[string], error) {
+				tokenCalls++
+				if tokenCalls == 1 {
+					return nil, sdkerrors.WithRetryMetadata(sdkerrors.NewOAuth2Error(429, "Limit", "", "", nil), metadata)
+				}
+				return renewalResult("fresh", base), nil
+			}, enums.StaleValueBehaviorBlock).WithClock(wall).WithTokenPolicy(enums.FailureModeStrict).WithSafeBackoffDiagnostics()
+			controlRenewal(token, mono, 0)
+			if _, err := token.Get(); !sdkerrors.IsThrottling(err) {
+				t.Fatal(err)
+			}
+			sts := NewCachedResultSupplier(func(ctx context.Context) (*RefreshResult[string], error) {
+				stsCalls++
+				return token.GetWithContext(ctx)
+			}, enums.StaleValueBehaviorBlock).WithClock(wall).WithColdStartThrottlingRetry(true).WithSafeBackoffDiagnostics().WithRetrySleeper(func(_ context.Context, d time.Duration) error {
+				waits = append(waits, d)
+				mono.set(mono.now() + d)
+				return nil
+			})
+			controlRenewal(sts, mono, 0)
+			mono.set(tc.entry)
+			if tc.entry == 10*time.Second {
+				for _, at := range []time.Duration{tc.entry, 50 * time.Second, 60*time.Second - time.Millisecond} {
+					mono.set(at)
+					if _, err := sts.Get(); retry.FromError(err) != metadata || sts.serverRetryAt != time.Minute || tokenCalls != 1 || stsCalls != 1 || len(waits) != 0 {
+						t.Fatalf("deadline moved or hint lost at %v: %v server=%v waits=%v", at, err, sts.serverRetryAt, waits)
+					}
+				}
+				mono.set(time.Minute)
+			}
+			got, err := sts.Get()
+			if err != nil || got == nil || got.Value != "fresh" || tokenCalls != 2 || stsCalls != 2 || mono.now() != time.Minute {
+				t.Fatalf("failed to recover at 60s: %v calls=%d/%d waits=%v", err, tokenCalls, stsCalls, waits)
+			}
+			if tc.entry == 59*time.Second && (len(waits) != 1 || waits[0] != time.Second) {
+				t.Fatal(waits)
+			}
+		})
 	}
 }

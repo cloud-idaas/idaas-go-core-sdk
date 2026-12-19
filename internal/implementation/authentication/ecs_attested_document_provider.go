@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
@@ -99,6 +100,9 @@ func (p *AlibabaCloudEcsAttestedDocumentProvider) GetAttestedDocumentWithContext
 			docResp,
 		)
 	}
+	if strings.TrimSpace(string(docResp.Body)) == "" {
+		return "", errors.NewCredentialError("EmptyEcsIdentityDocument", "empty ECS identity document", nil)
+	}
 	return string(docResp.Body), nil
 }
 
@@ -120,6 +124,9 @@ func (p *AlibabaCloudEcsAttestedDocumentProvider) fetchMetadataToken(ctx context
 			"Failed to fetch ECS IMDSv2 metadata token",
 			tokenResp,
 		)
+	}
+	if strings.TrimSpace(string(tokenResp.Body)) == "" {
+		return "", errors.NewCredentialError("EmptyEcsMetadataToken", "empty ECS metadata token", nil)
 	}
 	return string(tokenResp.Body), nil
 }

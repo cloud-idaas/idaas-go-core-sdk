@@ -357,17 +357,18 @@ func TestBoundary_TryReuseLocalCache_ExpiringTokenWithRefresh(t *testing.T) {
 		httpClient:          mock,
 		oauth2Util:          oauth2.NewOAuth2TokenUtil(mock),
 	}
+	defer p.Close()
 	writeBoundaryCacheFile(t, p, "test-old-1", "test-old-rt-1", 100, time.Now().Add(-90*time.Second))
 
-	result, cacheErr := p.tryReuseLocalCache(context.Background())
+	result, cacheErr := p.getCredential(context.Background())
 	if result == nil {
 		t.Fatalf("expected non-nil result from tryReuseLocalCache with refresh, err=%v", cacheErr)
 	}
-	if result.AccessToken != "test-refreshed-1" {
-		t.Errorf("expected refreshed tok 'test-refreshed-1', got '%s'", result.AccessToken)
+	if result.Value.AccessToken != "test-refreshed-1" {
+		t.Errorf("expected refreshed tok 'test-refreshed-1', got '%s'", result.Value.AccessToken)
 	}
-	if result.RefreshToken != "test-new-rt-1" {
-		t.Errorf("expected new rt 'test-new-rt-1', got '%s'", result.RefreshToken)
+	if result.Value.RefreshToken != "test-new-rt-1" {
+		t.Errorf("expected new rt 'test-new-rt-1', got '%s'", result.Value.RefreshToken)
 	}
 
 	// Verify cache file was overwritten with the refreshed value
@@ -411,21 +412,22 @@ func TestBoundary_TryReuseLocalCache_RefreshTokenPreserved(t *testing.T) {
 		httpClient:          mock,
 		oauth2Util:          oauth2.NewOAuth2TokenUtil(mock),
 	}
+	defer p.Close()
 	writeBoundaryCacheFile(t, p, "old-tok", "old-rt", 100, time.Now().Add(-90*time.Second))
 
-	result, err := p.tryReuseLocalCache(context.Background())
+	result, err := p.getCredential(context.Background())
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if result == nil {
 		t.Fatal("expected non-nil result from tryReuseLocalCache")
 	}
-	if result.AccessToken != "refreshed-tok" {
-		t.Errorf("expected 'refreshed-tok', got '%s'", result.AccessToken)
+	if result.Value.AccessToken != "refreshed-tok" {
+		t.Errorf("expected 'refreshed-tok', got '%s'", result.Value.AccessToken)
 	}
 	// server omitted refresh_token (empty in response), old one should be preserved
-	if result.RefreshToken != "old-rt" {
-		t.Errorf("expected old refresh_token 'old-rt' to be preserved, got '%s'", result.RefreshToken)
+	if result.Value.RefreshToken != "old-rt" {
+		t.Errorf("expected old refresh_token 'old-rt' to be preserved, got '%s'", result.Value.RefreshToken)
 	}
 }
 
@@ -450,7 +452,9 @@ func TestBoundary_TryReuseLocalCache_InvalidGrantReturnsNilNoErr(t *testing.T) {
 		httpClient:          mock,
 		oauth2Util:          oauth2.NewOAuth2TokenUtil(mock),
 	}
-	writeBoundaryCacheFile(t, p, "old-tok", "old-rt", 100, time.Now().Add(-90*time.Second))
+	defer p.Close()
+	p.sessionID = t.Name()
+	writeBoundaryCacheFile(t, p, "old-tok", "old-rt", 100, time.Now().Add(-110*time.Second))
 
 	result, err := p.tryReuseLocalCache(context.Background())
 	if result != nil {
@@ -479,7 +483,9 @@ func TestBoundary_TryReuseLocalCache_TransientErrPropagates(t *testing.T) {
 		httpClient:          mock,
 		oauth2Util:          oauth2.NewOAuth2TokenUtil(mock),
 	}
-	writeBoundaryCacheFile(t, p, "old-tok", "old-rt", 100, time.Now().Add(-90*time.Second))
+	defer p.Close()
+	p.sessionID = t.Name()
+	writeBoundaryCacheFile(t, p, "old-tok", "old-rt", 100, time.Now().Add(-110*time.Second))
 
 	result, err := p.tryReuseLocalCache(context.Background())
 	if result != nil {

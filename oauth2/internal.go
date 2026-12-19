@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strconv"
+
 	"time"
 
 	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
@@ -12,6 +13,7 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
 	"github.com/cloud-idaas/idaas-go-core-sdk/errors"
 	sdkhttp "github.com/cloud-idaas/idaas-go-core-sdk/http"
+	internalretry "github.com/cloud-idaas/idaas-go-core-sdk/internal/retry"
 	"github.com/cloud-idaas/idaas-go-core-sdk/retry"
 	"github.com/cloud-idaas/idaas-go-core-sdk/util"
 )
@@ -90,17 +92,14 @@ func (u *OAuth2TokenUtil) postFormWithValidation(
 	})
 	defer func() { failure = errors.WithRetryMetadata(failure, metadata) }()
 	if err != nil {
-		if metadata != (retry.Metadata{}) {
-			attached := errors.WithRetryMetadata(err, metadata)
-			if retry.FromError(attached) == metadata {
-				return attached
-			}
-			return errors.NewHttpError("TransportError", "Token HTTP request failed", metadata.HTTPStatus(), err)
-		}
-		return err
+		return tokenTransportFailure(err, metadata)
 	}
 	if !resp.IsSuccess() {
 		return parseOAuth2ErrorWithRetryMetadata(resp, metadata)
+	}
+	if popErr := checkEmbeddedPopAuthFailure(resp); popErr != nil {
+		metadata = internalretry.EmbeddedUnauthorized(metadata)
+		return popErr
 	}
 	if err := json.Unmarshal(resp.Body, out); err != nil {
 		// 带 requestId：解析失败意味着服务端返回预期外结构，正是最需对账的场景。
@@ -152,6 +151,9 @@ func parseOAuth2ErrorWithRetryMetadata(resp *domain.HttpResponse, metadata retry
 
 	var oauthErr errors.OAuth2Error
 	if jsonErr := json.Unmarshal(resp.Body, &oauthErr); jsonErr == nil && oauthErr.OAuthCode != "" {
+		if !errors.IsBoundedErrorCode(oauthErr.OAuthCode) {
+			oauthErr.OAuthCode = constants.OAuth2Failed
+		}
 		oauthErr.HTTPStatus = statusCode
 		oauthErr.RawBody = truncatedBody
 		parsed := errors.WithRetryMetadata(oauthErr.WithRequestId(requestId), metadata).(*errors.OAuth2Error)
@@ -190,4 +192,36 @@ func parseOAuth2ErrorWithRetryMetadata(resp *domain.HttpResponse, metadata retry
 		).WithRequestId(requestId)
 	}
 	return httpErr
+}
+
+var popExpectedBusinessFields = []string{
+	"access_token",
+	"id_token",
+	"device_code",
+	"data",
+	"credential",
+	"cloudAccountRoleAccessCredential",
+	"alibabaCloudStsToken",
+	"awsStsToken",
+	"tencentCloudStsToken",
+}
+
+func checkEmbeddedPopAuthFailure(resp *domain.HttpResponse) error {
+	if !resp.IsEmbeddedPopUnauthorized(popExpectedBusinessFields...) {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(resp.Body, &fields)
+	var desc string
+	for _, key := range []string{"message", "Message", "error_description"} {
+		if raw, ok := fields[key]; ok {
+			if err := json.Unmarshal(raw, &desc); err == nil && desc != "" {
+				break
+			}
+		}
+	}
+	requestId := resp.RequestId()
+	truncatedBody := util.TruncateForError(resp.Body, 512)
+	oauthErr := errors.NewOAuth2Error(401, "401", desc, truncatedBody, nil).WithRequestId(requestId)
+	return oauthErr
 }

@@ -235,7 +235,7 @@ func validateHttpConfiguration(httpConfig *HttpConfiguration) error {
 			)
 		}
 	}
-	return ValidateUserAgentConfiguration(httpConfig)
+	return nil
 }
 
 // validateStaleValueBehavior 校验 staleValueBehavior 取值合法性。

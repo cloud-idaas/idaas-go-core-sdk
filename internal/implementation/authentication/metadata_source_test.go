@@ -166,7 +166,7 @@ func TestMetadataSourceFailureCooldownDoesNotFallback_GR14(t *testing.T) {
 			clock.set(240 * time.Second)
 			atomic.StoreInt32(&failing, 1)
 			_, first := p.GetOidcTokenWithContext(context.Background())
-			if first == nil || s.failures != 1 || s.retryAt != 245*time.Second {
+			if first == nil || s.failures != 1 || s.retryAt != 241*time.Second {
 				t.Fatalf("first failure=%v count=%d retryAt=%v", first, s.failures, s.retryAt)
 			}
 			first.(*sdkerrors.HttpError).StatusCode = 401
@@ -180,11 +180,11 @@ func TestMetadataSourceFailureCooldownDoesNotFallback_GR14(t *testing.T) {
 			if got, err := p.GetOidcTokenWithContext(context.Background()); err == nil || got != "" || client.count() != 2 {
 				t.Fatal("expiry bypassed cooldown")
 			}
-			clock.set(245 * time.Second)
-			if _, err := p.GetOidcTokenWithContext(context.Background()); err == nil || client.count() != 3 || s.failures != 2 || s.retryAt != 255*time.Second {
+			clock.set(241 * time.Second)
+			if _, err := p.GetOidcTokenWithContext(context.Background()); err == nil || client.count() != 3 || s.failures != 2 || s.retryAt != 243*time.Second {
 				t.Fatal("cooldown completion cleared failure without a real success")
 			}
-			clock.set(255 * time.Second)
+			clock.set(243 * time.Second)
 			atomic.StoreInt32(&failing, 0)
 			if _, err := p.GetOidcTokenWithContext(context.Background()); err != nil || s.failures != 0 {
 				t.Fatalf("recovery=%v failures=%d", err, s.failures)
@@ -286,8 +286,8 @@ func TestMetadataSourceRetryHintSurvivesProjection(t *testing.T) {
 		t.Fatalf("status lost: %v", err)
 	}
 	deadline, ok := metadata.NotBefore()
-	if !ok || s.retryAt < deadline {
-		t.Fatalf("source retried before server deadline: %v %v", s.retryAt, deadline)
+	if !ok || deadline < 120*time.Second || s.retryAt < 60*time.Second {
+		t.Fatalf("source retried before capped server deadline: %v %v", s.retryAt, deadline)
 	}
 }
 
@@ -301,7 +301,7 @@ func TestMetadataSourceRejectedResponseIgnoresServerWait_GR09(t *testing.T) {
 			defer s.Close()
 			(&metadataTestClock{}).bind(s)
 			_, err := p.GetOidcTokenWithContext(context.Background())
-			if err == nil || retry.FromError(err).HTTPStatus() != status || s.retryAt != 5*time.Second {
+			if err == nil || retry.FromError(err).HTTPStatus() != status || s.retryAt != time.Second {
 				t.Fatalf("non-retryable HTTP status used server wait: status=%d err=%v retryAt=%v", status, err, s.retryAt)
 			}
 		})

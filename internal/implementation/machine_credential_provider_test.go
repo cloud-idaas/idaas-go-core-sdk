@@ -28,10 +28,15 @@ func TestFederationRejectionClassification(t *testing.T) {
 		err  error
 		want bool
 	}{
-		{"OAuth client denial", errors.NewOAuth2Error(http.StatusBadRequest, "invalid_client_assertion", "", "", nil), true},
-		{"OAuth forbidden", errors.NewOAuth2Error(http.StatusForbidden, "", "", "", nil), true},
-		{"HTTP unauthorized", errors.NewHttpError("", "", http.StatusUnauthorized, nil), true},
-		{"HTTP forbidden", errors.NewHttpError("", "", http.StatusForbidden, nil), true},
+		{"OAuth client denial", errors.NewOAuth2Error(http.StatusBadRequest, "invalid_client_assertion", "", "", nil), false},
+		{"OAuth forbidden", errors.NewOAuth2Error(http.StatusForbidden, "", "", "", nil), false},
+		{"HTTP unauthorized", errors.NewHttpError("", "", http.StatusUnauthorized, nil), false},
+		{"HTTP forbidden", errors.NewHttpError("", "", http.StatusForbidden, nil), false},
+		{"application disabled", errors.NewOAuth2Error(403, "application_disabled", "", "", nil), true},
+		{"no authorized scope", errors.NewOAuth2Error(404, "scope_not_found", "", "", nil), true},
+		{"ambiguous scope", errors.NewOAuth2Error(400, "invalid_scope", "", "", nil), false},
+		{"ambiguous federation", errors.NewOAuth2Error(400, "invalid_application_federated_credential_name", "", "", nil), false},
+		{"ambiguous unauthorized", errors.NewOAuth2Error(400, "unauthorized_client", "", "", nil), false},
 		{"OAuth unknown bad request", errors.NewOAuth2Error(http.StatusBadRequest, "unknown_error", "", "", nil), false},
 		{"OAuth rate limit", errors.NewOAuth2Error(http.StatusTooManyRequests, "access_denied", "", "", nil), false},
 		{"OAuth server failure", errors.NewOAuth2Error(http.StatusServiceUnavailable, "access_denied", "", "", nil), false},

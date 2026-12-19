@@ -21,6 +21,7 @@ import (
 	sdkerrors "github.com/cloud-idaas/idaas-go-core-sdk/errors"
 	"github.com/cloud-idaas/idaas-go-core-sdk/http"
 	"github.com/cloud-idaas/idaas-go-core-sdk/internal/deviceprompt"
+	"github.com/cloud-idaas/idaas-go-core-sdk/internal/tokenrefresh"
 	"github.com/cloud-idaas/idaas-go-core-sdk/logger"
 	"github.com/cloud-idaas/idaas-go-core-sdk/oauth2"
 	"github.com/cloud-idaas/idaas-go-core-sdk/util"
@@ -42,6 +43,8 @@ const (
 // HumanFederatedOidcTokenProvider 人类联邦 OIDC Token 提供者 ( HUMAN)
 // 支持 Device Code 流程和本地缓存复用
 type HumanFederatedOidcTokenProvider struct {
+	Authority                   tokenrefresh.Authority
+	revoked                     bool // guarded by tokenMu, includes an in-progress reauthentication
 	instanceId                  string
 	clientId                    string
 	scope                       string
@@ -64,7 +67,7 @@ type HumanFederatedOidcTokenProvider struct {
 	// `if p.supplier != nil` 与 getSupplier 内的写存在 data race；RWMutex 让读路径
 	// (热路径)走 RLock，写路径(初始化/Close)走 Lock，统一建立同步关系。
 	supplierMu sync.RWMutex
-	supplier   *cache.CachedResultSupplier[credential.IDaaSTokenResponse]
+	supplier   *cache.CachedResultSupplier[tokenrefresh.Personal]
 	closed     bool
 	cancel     context.CancelFunc
 
@@ -81,7 +84,8 @@ type HumanFederatedOidcTokenProvider struct {
 	// nil 表示首次启动（先尝试本地缓存，再走 device flow）。tokenMu 不跨网络调用持有。
 	tokenMu   sync.Mutex
 	lastToken *credential.IDaaSTokenResponse
-	sessionID string // Private login lineage, accessed only by the serialized refresh operation.
+	restored  *cache.RefreshResult[tokenrefresh.Personal] // initial disk snapshot, guarded by tokenMu
+	sessionID string                                      // Private login lineage, accessed only by the serialized refresh operation.
 }
 
 // WithBaseContext 注入宿主生命周期 ctx。
@@ -240,15 +244,46 @@ func (p *HumanFederatedOidcTokenProvider) GetCredentialWithContext(ctx context.C
 	if err != nil {
 		return nil, err
 	}
+	if result.IsExpired() || tokenrefresh.Revoked(result.Value) {
+		return nil, cache.ErrRefreshInvalidated
+	}
 	return result.Value.Clone(), nil
 }
 
-// getCredential 获取凭证，缓存与刷新时机交给 supplier。
-func (p *HumanFederatedOidcTokenProvider) getCredential(ctx context.Context) (*cache.RefreshResult[credential.IDaaSTokenResponse], error) {
-	return p.getSupplier().GetWithContext(ctx)
+// GetAssertionForExchange captures a grant for the selected login rather than
+// comparing a valid assertion with a subsequently rotated access token.
+func (p *HumanFederatedOidcTokenProvider) GetAssertionForExchange(ctx context.Context, clientID, scope string) (string, *tokenrefresh.Grant, error) {
+	result, err := p.getCredential(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	grant := result.Value.BeginExchange(clientID, scope)
+	if grant == nil || result.IsExpired() {
+		return "", nil, cache.ErrRefreshInvalidated
+	}
+	return result.Value.AccessToken, grant, nil
 }
 
-func (p *HumanFederatedOidcTokenProvider) getSupplier() *cache.CachedResultSupplier[credential.IDaaSTokenResponse] {
+// getCredential 获取凭证，缓存与刷新时机交给 supplier。
+func (p *HumanFederatedOidcTokenProvider) getCredential(ctx context.Context) (*cache.RefreshResult[tokenrefresh.Personal], error) {
+	supplier := p.getSupplier()
+	result, err := supplier.GetWithContext(ctx)
+	if err != nil || !result.ShouldPrefetch() {
+		return result, err
+	}
+	// A disk hit initially enters the supplier as a successful acquisition.
+	// Evaluate that snapshot under the normal prefetch/stale policy before
+	// delivering it, so the first renewal uses the same fallback and cooldown.
+	p.tokenMu.Lock()
+	restored := result == p.restored
+	p.tokenMu.Unlock()
+	if restored {
+		return supplier.GetWithContext(ctx)
+	}
+	return result, nil
+}
+
+func (p *HumanFederatedOidcTokenProvider) getSupplier() *cache.CachedResultSupplier[tokenrefresh.Personal] {
 	// double-checked locking。热路径先 RLock 快照，已初始化则直接返回，
 	// 避免每次取凭证都串行化。仅首次（supplier==nil）回退到写锁内初始化。
 	p.supplierMu.RLock()
@@ -298,6 +333,7 @@ func (p *HumanFederatedOidcTokenProvider) getSupplier() *cache.CachedResultSuppl
 func (p *HumanFederatedOidcTokenProvider) Close() error {
 	p.supplierMu.Lock()
 	p.closed = true
+	p.Authority.Close()
 	supplier, cancel := p.supplier, p.cancel
 	p.supplierMu.Unlock()
 	if cancel != nil {
@@ -311,15 +347,25 @@ func (p *HumanFederatedOidcTokenProvider) Close() error {
 
 // refresh 是 supplier 的 refreshFunc (ctx 透传)：
 // 首次启动时复用本地缓存，没有可用缓存再走 device flow；之后用上一次的 refresh_token 刷新。
-func (p *HumanFederatedOidcTokenProvider) refresh(ctx context.Context) (*cache.RefreshResult[credential.IDaaSTokenResponse], error) {
+func (p *HumanFederatedOidcTokenProvider) refresh(ctx context.Context) (*cache.RefreshResult[tokenrefresh.Personal], error) {
 	p.tokenMu.Lock()
-	last := p.lastToken
+	last, revoked := p.lastToken, p.revoked || p.Authority.Retired()
 	p.tokenMu.Unlock()
 
 	var token *credential.IDaaSTokenResponse
-	if last == nil {
+	var restored, retained bool
+	switch {
+	case revoked:
+		var err error
+		token, err = p.getTokenWithDeviceAuthorization(ctx)
+		if err != nil {
+			return nil, tokenrefresh.Rejection{Cause: err}
+		}
+		p.persistNewSession(ctx, token)
+	case last == nil:
 		var cacheErr error
 		token, cacheErr = p.tryReuseLocalCache(ctx)
+		restored = token != nil
 		if token == nil {
 			// Invalid grants are already treated as cache misses by tryReuseLocalCache.
 			// Other failures propagate without starting another interactive login.
@@ -335,21 +381,26 @@ func (p *HumanFederatedOidcTokenProvider) refresh(ctx context.Context) (*cache.R
 				"event", "human.token_authn", "timestamp", cache.GetClock().Now().UnixMilli())
 			p.persistNewSession(ctx, token)
 		}
-	} else {
+	default:
 		var err error
 		if last.RefreshToken != "" {
-			token, err = p.refreshSession(ctx, last)
+			token, retained, err = p.refreshSession(ctx, last)
 			if err != nil && !isInvalidGrantError(err) {
 				return nil, err
 			}
 		}
 		if token == nil {
 			if err != nil {
+				p.retireLogin(ctx)
 				logger.Default().Warn(ctx, "refresh token invalid, falling back to device flow",
 					"event", "human.fallback_device_flow", "error_code", "invalid_grant")
 			}
+			reauth := err != nil
 			token, err = p.getTokenWithDeviceAuthorization(ctx)
 			if err != nil {
+				if reauth {
+					return nil, tokenrefresh.Rejection{Cause: err}
+				}
 				return nil, err
 			}
 			p.persistNewSession(ctx, token)
@@ -361,17 +412,38 @@ func (p *HumanFederatedOidcTokenProvider) refresh(ctx context.Context) (*cache.R
 	if err := token.Normalize(token.ReceivedAt, cache.GetClock().Now()); err != nil {
 		return nil, err
 	}
-	p.tokenMu.Lock()
-	p.lastToken = token
-	p.tokenMu.Unlock()
-
-	// Preserve the original receipt time and conservative deadline, including
-	// when reusing a persisted token or receiving an earlier expires_at.
-	result, err := cache.NewRefreshResultWithExpiration(*token, token.ReceivedAt, token.ExpirationTime())
+	var initial *cache.RefreshResult[tokenrefresh.Personal]
+	// The supplier owns publication. Never acquire a supplier lock while
+	// holding tokenMu, including on peer retirement.
+	personal := p.Authority.Personal(*token, retained, func() {
+		p.tokenMu.Lock()
+		p.restored = initial
+		p.lastToken = token
+		p.revoked = false
+		p.tokenMu.Unlock()
+	})
+	result, err := cache.NewRefreshResultWithExpiration(personal, token.ReceivedAt, token.ExpirationTime())
 	if err != nil {
 		return nil, err
 	}
+	if restored && result.ShouldPrefetch() {
+		initial = &result
+	}
 	return &result, nil
+}
+
+// Retire only the rejected login. A concurrent writer may already have replaced
+// the file with credentials belonging to another login.
+func (p *HumanFederatedOidcTokenProvider) retireLogin(ctx context.Context) {
+	p.tokenMu.Lock()
+	p.revoked = true
+	p.lastToken = nil
+	p.Authority.RevokeLogin()
+	p.tokenMu.Unlock()
+	p.writeSessionIf(ctx, nil, func() bool {
+		current, _ := p.readLocalSession(ctx, false)
+		return current != nil && current.SessionID == p.sessionID
+	})
 }
 
 // readLocalSession accepts only a private cache bound to this provider's full identity.
@@ -417,8 +489,15 @@ func (p *HumanFederatedOidcTokenProvider) readLocalSession(ctx context.Context, 
 	return &stored, fromLegacy
 }
 
+func (p *HumanFederatedOidcTokenProvider) bindLogin() {
+	if p.sessionID != "" {
+		p.Authority.Bind(p.cacheFilename() + "\x00" + p.sessionID)
+	}
+}
+
 func (p *HumanFederatedOidcTokenProvider) persistNewSession(ctx context.Context, token *credential.IDaaSTokenResponse) {
 	p.sessionID = uuid.NewString()
+	p.bindLogin()
 	p.writeToLocalCache(ctx, token)
 }
 
@@ -428,6 +507,10 @@ func (p *HumanFederatedOidcTokenProvider) tryReuseLocalCache(ctx context.Context
 		return nil, nil
 	}
 	p.sessionID = session.SessionID
+	p.bindLogin()
+	if p.Authority.Retired() {
+		return nil, nil
+	}
 	localToken := session.Token
 	if fromLegacy {
 		p.writeSessionIf(ctx, localToken, func() bool {
@@ -435,15 +518,19 @@ func (p *HumanFederatedOidcTokenProvider) tryReuseLocalCache(ctx context.Context
 			return os.IsNotExist(err)
 		})
 	}
-	if fresh := freshHumanCacheToken(localToken); fresh != nil {
-		return fresh, nil
+	if !localToken.ReceivedAt.IsZero() {
+		restored := localToken.Clone()
+		if err := restored.Normalize(restored.ReceivedAt, cache.GetClock().Now()); err == nil {
+			return restored, nil
+		}
 	}
 	if localToken.RefreshToken == "" {
 		return nil, nil
 	}
-	token, err := p.refreshSession(ctx, localToken)
+	token, _, err := p.refreshSession(ctx, localToken)
 	if err != nil {
 		if isInvalidGrantError(err) {
+			p.retireLogin(ctx)
 			logger.Default().Debug(ctx, "cached refresh token invalid (invalid_grant)",
 				"event", "human.cache_refresh", "error_code", "invalid_grant")
 			return nil, nil
@@ -469,32 +556,60 @@ func freshHumanCacheToken(token *credential.IDaaSTokenResponse) *credential.IDaa
 	return normalized
 }
 
+// Keep the original receipt time and deadline of a longer-lived assertion,
+// but always advance its refresh token to the latest generation of this login.
+func retainLongerHumanAssertion(previous, renewed *credential.IDaaSTokenResponse) *credential.IDaaSTokenResponse {
+	if previous.ReceivedAt.IsZero() || !previous.ExpirationTime().After(renewed.ExpirationTime()) {
+		return renewed
+	}
+	retained := previous.Clone()
+	if err := retained.Normalize(retained.ReceivedAt, cache.GetClock().Now()); err != nil ||
+		!retained.ExpirationTime().After(renewed.ExpirationTime()) {
+		return renewed
+	}
+	retained.RefreshToken = renewed.RefreshToken
+	return retained
+}
+
 // Another process may already have rotated the rejected refresh token. Re-read
 // the bound cache once; a second rejection follows the normal login path.
-func (p *HumanFederatedOidcTokenProvider) refreshSession(ctx context.Context, expected *credential.IDaaSTokenResponse) (*credential.IDaaSTokenResponse, error) {
+func (p *HumanFederatedOidcTokenProvider) refreshSession(ctx context.Context, previous *credential.IDaaSTokenResponse) (*credential.IDaaSTokenResponse, bool, error) {
+	expected := previous
+	var recovered *credential.IDaaSTokenResponse
 	refreshToken := expected.RefreshToken
 	token, err := p.refreshToken(ctx, refreshToken)
 	if isInvalidGrantError(err) {
 		session, _ := p.readLocalSession(ctx, false)
 		if session == nil || p.sessionID == "" || session.SessionID != p.sessionID {
-			return nil, err
+			return nil, false, err
 		}
 		localToken := session.Token
 		if localToken.RefreshToken == "" || localToken.RefreshToken == refreshToken {
-			return nil, err
-		}
-		if fresh := freshHumanCacheToken(localToken); fresh != nil {
-			return fresh, nil
+			return nil, false, err
 		}
 		expected = localToken
 		refreshToken = localToken.RefreshToken
-		token, err = p.refreshToken(ctx, refreshToken)
+		recovered = freshHumanCacheToken(localToken)
+		if recovered != nil {
+			token, err = recovered, nil
+		} else {
+			token, err = p.refreshToken(ctx, refreshToken)
+		}
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if token.RefreshToken == "" {
 		token.RefreshToken = refreshToken
+	}
+	// Select the pair before the guarded disk write and supplier commit.
+	raw := token
+	token = retainLongerHumanAssertion(previous, token)
+	if token == recovered {
+		return token, token != raw, nil // The peer already persisted this exact pair.
+	}
+	if expected != previous && recovered == nil {
+		token = retainLongerHumanAssertion(expected, token)
 	}
 	p.writeSessionIf(ctx, token, func() bool {
 		current, _ := p.readLocalSession(ctx, false)
@@ -505,7 +620,7 @@ func (p *HumanFederatedOidcTokenProvider) refreshSession(ctx context.Context, ex
 			(current.Token.AccessToken == expected.AccessToken &&
 				current.Token.ExpirationTime().Unix() == expected.ExpirationTime().Unix())
 	})
-	return token, nil
+	return token, token != raw, nil
 }
 
 // getTokenWithDeviceAuthorization 通过 Device Code 流程获取令牌 (ctx 透传)
@@ -708,7 +823,7 @@ func resolveDeviceCodeDeadline(expiresAt, expiresIn int64, requested ...time.Tim
 // 让用户重新授权;而网络抖动 / 5xx 等瞬时错误不应触发回退,避免强迫用户重新扫码。
 func isInvalidGrantError(err error) bool {
 	oauth2Err := oauthClientError(err)
-	return oauth2Err != nil && oauth2Err.OAuthCode == "invalid_grant"
+	return oauth2Err != nil && oauth2Err.OAuthCode == "invalid_grant" && !sdkerrors.IsRetryable(err)
 }
 
 func oauthClientError(err error) *sdkerrors.OAuth2Error {

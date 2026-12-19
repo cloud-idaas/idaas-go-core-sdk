@@ -122,7 +122,7 @@ func main() {
 | `openApiEndpoint` | 仅调用 EIAM OpenAPI 的插件需要 |
 | `developerApiEndpoint` | 可选，Developer API 端点 |
 | `httpConfiguration` | 可选，`connectTimeout`/`readTimeout` 单位为毫秒，默认 5000/10000，范围 2000–60000；缺省或零值使用默认值。代理配置见 [HTTPS 代理](#https-代理)。 |
-| `failureMode` | 等待共享刷新失败时，默认 `LENIENT` 可回退仍有效的令牌，`STRICT` 返回失败。两种模式均拒绝过期令牌，并在收到明确的 HUMAN 联邦拒绝时清除相应应用令牌 |
+| `failureMode` | 等待共享刷新失败时，默认 `LENIENT` 可回退仍有效的令牌，`STRICT` 返回失败。两种模式均拒绝过期令牌，并在收到明确的 HUMAN 联邦拒绝时停止交付受影响的应用或 Scope 令牌 |
 | `allowInsecureEndpoint` | 默认 `false`。CLIENT 本地测试可开启以使用显式 HTTP 端点。HUMAN 要求为 `false`。 |
 | `httpConfiguration.unsafeIgnoreSslCert` | 默认 `false`。CLIENT 本地测试可开启以跳过证书校验。HUMAN 要求为 `false`。 |
 
@@ -288,10 +288,37 @@ subject 类型默认为 Access Token；scope 缺省时使用提供者的默认�
 | `ClientRequestCanceled` | 调用方取消或超时，可用 `errors.Is` 区分 |
 | `CachedRefreshInBackoff` | 上次刷新失败及重试退避窗口 |
 
-每个 Provider 的刷新失败共享冷却：依次为 5～6、10～12、20～24、25～30 秒；可重试响应中的有效 `Retry-After` 可要求等待更久。普通读取与凭据到期不重置冷却。`WithClock` 控制凭据期限，冷却使用独立单调时钟。当前刷新轮次的回调错误保留原有身份，后续冷却诊断使用独立的脱敏快照。
+### 升级至 `v0.1.3-beta.0`
 
-使用 `errors.As` 获取错误类型，通过 `ErrorCode()` 判断分类。
-原始响应、完整描述、解包后的原因、令牌 getter 和 JSON 序列化结果可能含凭据，不要记录到日志。
+保留标准库 `errors`，同时导入 `coreerrors "github.com/cloud-idaas/idaas-go-core-sdk/errors"`。
+`coreerrors.Classify(err)` 可沿错误链读取 `Kind`、`StatusCode`、`ErrorCode`、`RequestId`、`IsThrottling` 和 `IsRetryable`。
+只判断限流或可重试性时可用 `coreerrors.IsThrottling(err)` 或 `coreerrors.IsRetryable(err)`。
+
+- 请更新依赖 `OAuth2Error` 等兜底字符串的告警。SDK 按 `error`、`error_code`、`Code`、`code` 的顺序读取错误码，保留符合格式限制的标识符。请求 ID 优先取自响应体，再查 `X-IDaaS-Request-Id` 等响应头，非 JSON 响应也能提取。
+- 继续用 `errors.As` 匹配协议错误。OAuth 4xx 有错误码时返回 `*coreerrors.OAuth2Error`，其他 4xx 可能返回 `*coreerrors.HttpError`，5xx 返回 `*coreerrors.ServerError`。POP 返回 HTTP 200、`code=401` 且缺少预期业务载荷时，按 401 认证失败处理。
+- 按分类决定是否重试。HTTP 400 `Throttling.Api` 和 403 `primary_instance_in_transition` 可重试，HTTP 500 `UnauthorizedOperation` 属于授权拒绝。HTTP 429 优先于拒绝码判为限流。
+
+#### 启动和刷新
+
+非默认 Scope 首次获取凭据失败且带有有效的 `Retry-After` 时，工厂会为该 Scope 保留原截止时间。期限内再次请求会在本地快速失败，等待时间不会延长，其他 Scope 不受影响。
+
+Akless STS 请求遇到限流且符合短重试条件时，SDK 在带抖动的退避时间、Token 剩余冷却时间和服务端要求的等待时间中取最大值。剩余预算不足时，SDK 返回失败，不会提前重试。
+
+当错误字段为对象等不支持的类型时，SDK 继续检查下一个字段。例如，`error` 为对象时仍可识别 `Code: Throttling`。
+
+OAuth 表单请求遇到自定义 HTTP 传输错误时，SDK 返回脱敏摘要。请用 `errors.Is` 或 `errors.As` 判断原因，避免直接比较错误对象或匹配错误文本。原始错误可能包含凭据，请勿记录。
+
+CLIENT 和联邦 HUMAN 在 `factory.Init` 预热默认 Scope 时最多尝试 4 次，请为启动探针预留时间。仅限流或瞬态失败触发重试。Equal Jitter 本地等待依次为 250–500、500–1000、1000–2000 毫秒。有效 `Retry-After` 可延长单次等待至 5 秒，超过 5 秒则停止重试。每次重试前记录脱敏警告。最终失败时工厂回到未初始化状态，向调用方返回错误。自定义 HTTP 客户端请关闭额外自动重试。
+
+- 并发调用共享刷新。单个调用方等待超时不取消共享刷新。从未成功缓存时，整轮失败后只要没有有效服务端限制，下一次调用即可重试。
+- 普通续期失败保留有效令牌，本轮不等待重试。到期更早的新令牌不能覆盖仍有效的旧令牌。进入 `stale` 之前，两种模式在预取失败后均可返回有效值。进入 `stale` 后，刷新失败或仍在冷却时仅 `LENIENT` 可回退有效值。需要立即获知失败时将 `failureMode` 设为 `STRICT`。
+- 刷新成功但新凭据到期更早时，两种模式均继续交付仍有效且获准的原凭据。连续出现时，下次刷新间隔依次为 1、2、4、8、10 秒，叠加 0–20% 正抖动，调用方无需睡眠。首次进入 `stale` 可越过预取间隔一次。写入新凭据、硬过期或真实失败后重新计数，失败冷却与服务端限制独立生效。
+- 续期或抢救失败后，本地冷却基准依次为 1、2、4、8、10 秒，叠加 0–20% 正抖动。限流或 HTTP 503/429 携带的有效 `Retry-After` 独立保留，最长 60 秒。两种限制均结束后才能发请求。
+- 首次读到 `ExpiresAt` 已到时，只重置本地冷却和失败计数。服务端允许后立即合并发起一轮抢救刷新，失败后从 1 秒基准重新冷却，重复读取不能绕过。成功写入后清除两种限制。例如，收到不含 `Retry-After` 的 HTTP 503 后，相隔 100 毫秒再调用，冷启动可重新请求，抢救失败则仍在冷却。`WithClock` 控制凭据期限，冷却使用单调时钟。可用 `errors.Is` 匹配 `cache.ErrRefreshInBackoff`，读取脱敏的冷却诊断。
+
+HUMAN 联邦认证遇到超时、限流或主备切换时保留人员会话和目标应用的有效令牌。单独的 401/403 不足以证明撤权。明确拒绝某应用或 Scope 时，即使在 `LENIENT` 下也停止交付对应旧令牌，其他授权仍可用。人员 Refresh Token 明确失效后，先尝试恢复同一次登录已轮换的凭据，无法恢复才要求重新认证。过期或明确失效的令牌均不可交付。
+
+本轮回调错误保留原有身份，后续冷却诊断使用独立的脱敏快照。原始响应、完整描述、解包后的原因、令牌 getter 和 JSON 序列化结果可能含凭据，不要记录到日志。
 详见[错误诊断说明](docs/core-parity-migration.md#error-diagnostics)。
 
 ## 文档导航

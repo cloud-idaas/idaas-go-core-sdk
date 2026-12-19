@@ -79,6 +79,15 @@ func (s *metadataSource) Close() error {
 	return nil
 }
 
+// ResetFailureCooldown clears an active IMDS failure cooldown without discarding an already cached valid token.
+func (s *metadataSource) ResetFailureCooldown() {
+	s.mu.Lock()
+	if s.failure != nil {
+		s.failure, s.failures, s.retryAt = nil, 0, 0
+	}
+	s.mu.Unlock()
+}
+
 func (s *metadataSource) get(ctx context.Context, code, event string, fetch func(context.Context) (string, int64, error)) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -206,13 +215,15 @@ func (s *metadataSource) run(flight *metadataFlight, base context.Context, timeo
 		} else {
 			flight.token = ""
 			s.failure = flight.err
-			if s.failures < 4 {
+			if s.failures < 5 {
 				s.failures++
 			}
 			switch metadata.HTTPStatus() {
 			case 408, 429, 500, 502, 503, 504:
 			default:
-				metadata = retry.Metadata{}
+				if !errors.IsThrottling(flight.err) {
+					metadata = retry.Metadata{}
+				}
 			}
 			s.retryAt = internalretry.NextRetryAt(s.failures, mono, metadata, s.random(), s.random())
 		}

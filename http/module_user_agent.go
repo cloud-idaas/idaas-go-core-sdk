@@ -1,6 +1,8 @@
 package http
 
 import (
+	"context"
+	"fmt"
 	"path"
 	"runtime/debug"
 	"strings"
@@ -8,38 +10,43 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/config"
 	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
 	sdkerrors "github.com/cloud-idaas/idaas-go-core-sdk/errors"
+	"github.com/cloud-idaas/idaas-go-core-sdk/logger"
 )
 
-// BuildUserAgentWithModule appends an SDK module's repository name and its own
-// version to Core's configured User-Agent. modulePath is the SDK's Go module
-// path; its final element must be the repository name. A non-development
-// stampedVersion takes precedence over build metadata. Local replacements and
-// unavailable versions use 0.0.0-dev rather than claiming a released version.
-// Call this at client construction to snapshot hostname and diagnostic labels.
+// BuildUserAgentWithModule composes a module-initiated User-Agent placing
+// <module>/<module-version> first, followed by idaas-go-core-sdk/<core-version>,
+// Go/<ver> OS(<goos>; <goarch>), and optional sanitized diagnostic metadata.
+// A non-development stampedVersion takes precedence over build metadata.
+// Local replacements and unavailable versions fall back to "unknown".
 func BuildUserAgentWithModule(h *config.HttpConfiguration, modulePath, stampedVersion string) (string, error) {
 	name := path.Base(modulePath)
-	if modulePath == "" || strings.HasSuffix(modulePath, "/") || name == "." || name == ".." || name == sdkName || !userAgentProductToken(name) {
+	if modulePath == "" || strings.HasSuffix(modulePath, "/") || len(name) > maxUserAgentFieldLength || name == "." || name == ".." || name == sdkName || !userAgentProductToken(name) {
 		return "", sdkerrors.NewConfigError(constants.InvalidParameter, "User-Agent module must identify an SDK repository other than Core", nil)
-	}
-	base, err := BuildUserAgentWithConfiguration(h)
-	if err != nil {
-		return "", err
 	}
 	info, _ := debug.ReadBuildInfo()
 	version := moduleUserAgentVersion(modulePath, stampedVersion, info)
-	if !userAgentProductToken(version) {
-		return "", sdkerrors.NewConfigError(constants.InvalidParameter, "User-Agent module version must be a product token", nil)
+	coreComponent := fmt.Sprintf("%s/%s", sdkName, resolveSdkVersion())
+	prefix := buildUserAgentPrefix([]string{name + "/" + version, coreComponent})
+	if len(prefix) > maxUserAgentLength && version != defaultSdkVersion {
+		logger.Default().Warn(context.Background(),
+			"module User-Agent prefix exceeded 512-byte limit; falling back version to unknown",
+			"event", "http.userAgent.invalidVersion",
+		)
+		version = defaultSdkVersion
 	}
-	value := base + " " + name + "/" + version
-	if err := config.ValidateUserAgentValue(value); err != nil {
-		return "", err
-	}
-	return value, nil
+	return composeUserAgent([]string{name + "/" + version, coreComponent}, h), nil
 }
 
 func moduleUserAgentVersion(modulePath, stamped string, info *debug.BuildInfo) string {
-	if v := strings.TrimSpace(stamped); v != "" && v != defaultSdkVersion && v != "(devel)" {
-		return v
+	if s := strings.TrimSpace(stamped); s != "" && !isUnstampedVersion(s) {
+		if len(s) <= maxUserAgentFieldLength && userAgentProductToken(s) {
+			return s
+		}
+		logger.Default().Warn(context.Background(),
+			"invalid stamped SDK version; falling back to unknown",
+			"event", "http.userAgent.invalidVersion",
+		)
+		return defaultSdkVersion
 	}
 	if info == nil {
 		return defaultSdkVersion
@@ -59,7 +66,7 @@ func moduleUserAgentVersion(modulePath, stamped string, info *debug.BuildInfo) s
 		if selected.Replace != nil {
 			selected = selected.Replace
 		}
-		if v := strings.TrimSpace(selected.Version); v != "" && v != "(devel)" {
+		if v := strings.TrimSpace(selected.Version); !isUnstampedVersion(v) && len(v) <= maxUserAgentFieldLength && userAgentProductToken(v) {
 			return v
 		}
 	}

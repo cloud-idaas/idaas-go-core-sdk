@@ -3,16 +3,18 @@ package http
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"os"
 	"runtime"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"sync"
 
 	"github.com/cloud-idaas/idaas-go-core-sdk/config"
+	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
 	"github.com/cloud-idaas/idaas-go-core-sdk/domain"
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
+	"github.com/cloud-idaas/idaas-go-core-sdk/logger"
 	"github.com/cloud-idaas/idaas-go-core-sdk/retry"
 )
 
@@ -30,10 +32,19 @@ const (
 //	go build -ldflags "-X github.com/cloud-idaas/idaas-go-core-sdk/http.sdkVersion=$(git describe --tags)"
 //
 // -X 要求字符串变量。未注入时，resolveSdkVersion 优先读取消费者的模块构建信息，
-// 无可用版本时返回占位值；源码中不固定发布版本。
+// 无可用版本时返回占位值 "unknown"；源码中不固定发布版本。
 var sdkVersion = "0.0.0-dev"
 
-const defaultSdkVersion = "0.0.0-dev"
+const (
+	defaultSdkVersion       = "unknown"
+	maxUserAgentFieldLength = 128
+	maxUserAgentLength      = 512
+)
+
+func isUnstampedVersion(v string) bool {
+	v = strings.TrimSpace(v)
+	return v == "" || v == "0.0.0-dev" || v == "(devel)" || v == defaultSdkVersion
+}
 
 // resolvedVersion 缓存 resolveSdkVersion 的结果，避免每次 BuildUserAgent 都调用 debug.ReadBuildInfo。
 var (
@@ -43,30 +54,39 @@ var (
 
 // resolveSdkVersion 按优先级解析 SDK 版本号：
 //  1. -ldflags 注入的 sdkVersion（非空且非默认占位值）——显式注入优先于自动推断
-//  2. debug.ReadBuildInfo().Deps 中匹配 modulePath 的依赖版本（库消费者场景）
-//  3. "0.0.0-dev" 兜底
+//  2. debug.ReadBuildInfo() 中匹配 modulePath 的模块版本（库消费者场景）
+//  3. "unknown" 兜底
 func resolveSdkVersion() string {
 	resolveOnce.Do(func() {
 		// 1. -ldflags 注入的值（非默认占位值时视为有效注入）。
-		if sdkVersion != "" && sdkVersion != defaultSdkVersion {
-			resolvedVersion = sdkVersion
+		if v := strings.TrimSpace(sdkVersion); !isUnstampedVersion(v) {
+			if len(v) <= maxUserAgentFieldLength && userAgentProductToken(v) {
+				resolvedVersion = v
+			} else {
+				resolvedVersion = defaultSdkVersion
+			}
 			return
 		}
 
-		// 2. 从消费者二进制的依赖列表中查找本 SDK 模块版本。
+		// 2. 从消费者二进制的构建信息中查找本 SDK 模块版本。
 		if info, ok := debug.ReadBuildInfo(); ok {
-			for _, dep := range info.Deps {
-				if dep.Path == modulePath {
-					v := strings.TrimSpace(dep.Version)
-					if dep.Replace != nil {
-						v = strings.TrimSpace(dep.Replace.Version)
-					}
-					if v != "" && v != "(devel)" && v != defaultSdkVersion {
-						resolvedVersion = v
-						return
-					}
-					break
+			modules := make([]*debug.Module, 0, 1+len(info.Deps))
+			modules = append(modules, &info.Main)
+			modules = append(modules, info.Deps...)
+			for _, dep := range modules {
+				if dep == nil || dep.Path != modulePath {
+					continue
 				}
+				selected := dep
+				if selected.Replace != nil {
+					selected = selected.Replace
+				}
+				v := strings.TrimSpace(selected.Version)
+				if !isUnstampedVersion(v) && len(v) <= maxUserAgentFieldLength && userAgentProductToken(v) {
+					resolvedVersion = v
+					return
+				}
+				break
 			}
 		}
 
@@ -78,26 +98,202 @@ func resolveSdkVersion() string {
 
 // GetSdkVersion 返回当前 SDK 版本号。
 //
-// 依次使用 -ldflags 注入值、消费者依赖模块版本、"0.0.0-dev" 占位值。
+// 依次使用 -ldflags 注入值、消费者依赖模块版本、"unknown" 占位值。
 //
 // Experimental: beta API.
 func GetSdkVersion() string {
 	return resolveSdkVersion()
 }
 
-// baseUserAgent builds runtime and SDK version metadata without credentials.
-//
-// 格式：idaas-go-core-sdk/<version> (<goos>; <goarch>) go/<goversion>
-// 例如：idaas-go-core-sdk/0.1.0 (linux; amd64) go/go1.21.5
-//
-// 带上 Go 版本是为了让服务端能在出现"仅某个 Go 版本复现"的问题时快速定位
-// （典型如 TLS 栈、http2 行为随 Go 版本变化）。此基础部分不含主机标识或凭证。
-func baseUserAgent() string {
-	return fmt.Sprintf("%s/%s (%s; %s) go/%s",
-		sdkName, resolveSdkVersion(), runtime.GOOS, runtime.GOARCH, runtime.Version())
+func resolveGoVersion() string {
+	v := strings.TrimSpace(runtime.Version())
+	v = strings.TrimPrefix(v, "go")
+	if v == "" || !userAgentProductToken(v) {
+		return defaultSdkVersion
+	}
+	return v
+}
+
+func resolveOSField(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" || !userAgentProductToken(v) {
+		return defaultSdkVersion
+	}
+	return v
+}
+
+func buildUserAgentPrefix(components []string) string {
+	parts := make([]string, 0, len(components)+2)
+	parts = append(parts, components...)
+	parts = append(parts, "Go/"+resolveGoVersion(),
+		fmt.Sprintf("OS(%s; %s)", resolveOSField(runtime.GOOS), resolveOSField(runtime.GOARCH)))
+	return strings.Join(parts, " ")
 }
 
 var localHostname = os.Hostname
+
+func validateUserAgentOverride(raw string) (string, bool) {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] > 0x7E {
+			return "", false
+		}
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > maxUserAgentLength {
+		return "", false
+	}
+	return trimmed, true
+}
+
+func sanitizeUserAgentField(fieldName, raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if len(trimmed) <= maxUserAgentFieldLength && userAgentProductToken(trimmed) && !strings.Contains(trimmed, "--") && !strings.HasPrefix(trimmed, "-") && !strings.HasSuffix(trimmed, "-") {
+		return trimmed
+	}
+
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	lastDash := false
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if ch < 0x20 || ch == 0x7F || ch > 0x7E {
+			continue
+		}
+		if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+			ch == '.' || ch == '_' || ch == '+' || ch == '-' {
+			if ch == '-' {
+				if !lastDash {
+					b.WriteByte('-')
+					lastDash = true
+				}
+			} else {
+				b.WriteByte(ch)
+				lastDash = false
+			}
+		} else if !lastDash {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+
+	sanitized := strings.Trim(b.String(), "-")
+	if len(sanitized) > maxUserAgentFieldLength {
+		sanitized = strings.TrimRight(sanitized[:maxUserAgentFieldLength], "-")
+	}
+	logger.Default().Warn(context.Background(),
+		"User-Agent metadata field sanitized or omitted",
+		"event", "http.userAgent.sanitized",
+		"field", fieldName,
+	)
+	return sanitized
+}
+
+func composeUserAgent(components []string, h *config.HttpConfiguration) string {
+	if h != nil && h.UserAgent != "" {
+		if override, ok := validateUserAgentOverride(h.UserAgent); ok {
+			return override
+		}
+		logger.Default().Warn(context.Background(),
+			"invalid httpConfiguration.userAgent override; falling back to default User-Agent",
+			"event", "http.userAgent.invalidOverride",
+		)
+	}
+
+	prefix := buildUserAgentPrefix(components)
+	var optional []string
+
+	enabled := h == nil || h.UserAgentHostnameEnabled == nil || *h.UserAgentHostnameEnabled
+	if enabled {
+		rawHost := ""
+		if h != nil {
+			rawHost = h.UserAgentHostname
+		}
+		var host string
+		if strings.TrimSpace(rawHost) != "" {
+			host = sanitizeUserAgentField("hostname", rawHost)
+		} else if detected, err := localHostname(); err == nil {
+			host = sanitizeUserAgentField("hostname", detected)
+		}
+		if host != "" {
+			optional = append(optional, "hostname/"+host)
+		}
+	}
+	if h != nil {
+		if app := sanitizeUserAgentField("app", h.UserAgentApplicationName); app != "" {
+			optional = append(optional, "app/"+app)
+		}
+		if appVer := sanitizeUserAgentField("app-version", h.UserAgentApplicationVersion); appVer != "" {
+			optional = append(optional, "app-version/"+appVer)
+		}
+		if dep := sanitizeUserAgentField("deployment", h.UserAgentDeploymentEnvironment); dep != "" {
+			optional = append(optional, "deployment/"+dep)
+		}
+	}
+
+	if len(optional) == 0 {
+		return prefix
+	}
+	ua := prefix + " " + strings.Join(optional, " ")
+	if len(ua) <= maxUserAgentLength {
+		return ua
+	}
+
+	dropped := false
+	for len(optional) > 0 && len(prefix+" "+strings.Join(optional, " ")) > maxUserAgentLength {
+		optional = optional[:len(optional)-1]
+		dropped = true
+	}
+	if dropped {
+		logger.Default().Warn(context.Background(),
+			"User-Agent exceeded 512-byte limit; dropped optional diagnostic tokens",
+			"event", "http.userAgent.truncated",
+		)
+	}
+	if len(optional) == 0 {
+		return prefix
+	}
+	return prefix + " " + strings.Join(optional, " ")
+}
+
+func resolveExplicitUserAgent(headers map[string]string) (string, bool) {
+	if len(headers) == 0 {
+		return "", false
+	}
+	var uaKeys []string
+	for k := range headers {
+		if strings.EqualFold(k, constants.HeaderUserAgent) {
+			uaKeys = append(uaKeys, k)
+		}
+	}
+	if len(uaKeys) == 0 {
+		return "", false
+	}
+	sort.Strings(uaKeys)
+	var chosen string
+	hasValid := false
+	hadInvalid := false
+	for _, k := range uaKeys {
+		if v, ok := validateUserAgentOverride(headers[k]); ok {
+			chosen = v
+			hasValid = true
+		} else {
+			hadInvalid = true
+		}
+	}
+	if hadInvalid {
+		logger.Default().Warn(context.Background(),
+			"invalid explicit User-Agent header ignored",
+			"event", "http.userAgent.invalidHeader",
+		)
+	}
+	if hasValid {
+		return chosen, true
+	}
+	return "", true
+}
 
 // BuildUserAgent includes the local hostname by default. To omit it, use
 // BuildUserAgentWithConfiguration with UserAgentHostnameEnabled set to false.
@@ -106,42 +302,7 @@ func BuildUserAgent() string { ua, _ := BuildUserAgentWithConfiguration(nil); re
 
 // BuildUserAgentWithConfiguration includes only locally obtained host metadata.
 func BuildUserAgentWithConfiguration(h *config.HttpConfiguration) (string, error) {
-	if err := config.ValidateUserAgentConfiguration(h); err != nil {
-		return "", err
-	}
-	ua := baseUserAgent()
-	enabled := h == nil || h.UserAgentHostnameEnabled == nil || *h.UserAgentHostnameEnabled
-	host := ""
-	if enabled {
-		if h != nil {
-			host = h.UserAgentHostname
-		}
-		if host == "" {
-			var err error
-			host, err = localHostname()
-			if err != nil {
-				host = ""
-			}
-			if config.ValidateUserAgentConfiguration(&config.HttpConfiguration{UserAgentHostname: host}) != nil {
-				host = ""
-			}
-		}
-	}
-	appendValue := func(name, value string) {
-		if value != "" {
-			ua += " " + name + "/" + url.PathEscape(value)
-		}
-	}
-	appendValue("hostname", host)
-	if h != nil {
-		appendValue("app", h.UserAgentApplicationName)
-		appendValue("app-version", h.UserAgentApplicationVersion)
-		appendValue("deployment", h.UserAgentDeploymentEnvironment)
-	}
-	if err := config.ValidateUserAgentValue(ua); err != nil {
-		return "", err
-	}
-	return ua, nil
+	return composeUserAgent([]string{fmt.Sprintf("%s/%s", sdkName, resolveSdkVersion())}, h), nil
 }
 
 type userAgentClient struct {
@@ -150,7 +311,7 @@ type userAgentClient struct {
 }
 
 // WithUserAgentConfiguration applies metadata even to a custom HTTP client.
-// The caller's explicit User-Agent header remains authoritative.
+// The caller's explicit User-Agent header remains authoritative when valid.
 func WithUserAgentConfiguration(client HttpClient, h *config.HttpConfiguration) (HttpClient, error) {
 	value, err := BuildUserAgentWithConfiguration(h)
 	if err != nil {
@@ -173,15 +334,16 @@ func (c *userAgentClient) executeWithRetryMetadata(ctx context.Context, request 
 	}
 	snapshot := *request
 	snapshot.Headers = make(map[string]string, len(request.Headers)+1)
-	explicit := false
 	for k, v := range request.Headers {
-		snapshot.Headers[k] = v
-		if strings.EqualFold(k, "User-Agent") {
-			explicit = true
+		if strings.EqualFold(k, constants.HeaderUserAgent) {
+			continue
 		}
+		snapshot.Headers[k] = v
 	}
-	if !explicit {
-		snapshot.Headers["User-Agent"] = c.value
+	if explicitUA, hasExplicit := resolveExplicitUserAgent(request.Headers); hasExplicit && explicitUA != "" {
+		snapshot.Headers[constants.HeaderUserAgent] = explicitUA
+	} else {
+		snapshot.Headers[constants.HeaderUserAgent] = c.value
 	}
 	return ExecuteContextWithRetryMetadata(c.delegate, ctx, &snapshot)
 }

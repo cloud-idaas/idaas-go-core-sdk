@@ -23,7 +23,7 @@ func TestReviewRedactQuotedCredentialAssignments(t *testing.T) {
 }
 
 func TestReviewOAuthServerSummaryPreservesStructuredCode(t *testing.T) {
-	const secret = "synthetic-secret-in-untrusted-code"
+	const secret = "synthetic secret in untrusted code"
 	inner := NewOAuth2Error(503, secret, secret, secret, nil)
 	err := NewServerError(secret, "OAuth2 server error", 503, inner)
 	if strings.Contains(err.Error(), secret) {
@@ -32,8 +32,10 @@ func TestReviewOAuthServerSummaryPreservesStructuredCode(t *testing.T) {
 	if err.ErrorCode() != secret || inner.ErrorCode() != secret || inner.FullDescription() != secret {
 		t.Fatal("explicit diagnostic contract changed")
 	}
-	known := NewOAuth2Error(503, "temporarily_unavailable", secret, "", nil)
-	if !strings.Contains(NewServerError(known.OAuthCode, "OAuth2 server error", 503, known).Error(), known.OAuthCode) {
-		t.Fatal("standard protocol code was lost")
+	for _, code := range []string{"temporarily_unavailable", "Throttling.User", "UnauthorizedOperation"} {
+		known := NewOAuth2Error(503, code, secret, "", nil)
+		if !strings.Contains(NewServerError(known.OAuthCode, "OAuth2 server error", 503, known).Error(), known.OAuthCode) {
+			t.Fatalf("bounded protocol code %q was lost", code)
+		}
 	}
 }

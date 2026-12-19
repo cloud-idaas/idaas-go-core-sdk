@@ -122,7 +122,7 @@ func TestFromErrorBoundedAndSafe(t *testing.T) {
 }
 
 func TestNextRetryAtRangesAndServerDeadline(t *testing.T) {
-	for n, b := range []time.Duration{5, 10, 20, 25, 25} {
+	for n, b := range []time.Duration{1, 2, 4, 8, 10, 10} {
 		for _, u := range []float64{0, 1} {
 			want := 100*time.Second + b*time.Second + time.Duration(float64(b*time.Second)*.2*u)
 			if got := NextRetryAt(uint32(n+1), 100*time.Second, Metadata{}, u, 0); got != want {
@@ -130,25 +130,31 @@ func TestNextRetryAtRangesAndServerDeadline(t *testing.T) {
 			}
 		}
 	}
-	metadata := Parse(503, map[string][]string{"Retry-After": {"120"}}, time.Now(), 0)
+	uncapped := Parse(503, map[string][]string{"Retry-After": {"30"}}, time.Now(), 0)
 	for _, v := range []float64{0, 1} {
-		if got := NextRetryAt(4, 0, metadata, 0, v); got != 120*time.Second+time.Duration(v*float64(5*time.Second)) {
-			t.Fatal("server deadline truncated or jitter lost", got)
+		if got := NextRetryAt(5, 0, uncapped, 0, v); got != 30*time.Second+time.Duration(v*float64(2*time.Second)) {
+			t.Fatal("uncapped server deadline or jitter lost", got)
 		}
 	}
-	if got := NextRetryAt(1, 0, metadata, 1, .00001); got != 120*time.Second+time.Millisecond {
+	metadata := Parse(503, map[string][]string{"Retry-After": {"120"}}, time.Now(), 0)
+	for _, v := range []float64{0, 1} {
+		if got := NextRetryAt(5, 0, metadata, 0, v); got != 60*time.Second+time.Duration(v*float64(2*time.Second)) {
+			t.Fatal("server deadline not capped at 60s or jitter lost", got)
+		}
+	}
+	if got := NextRetryAt(1, 0, metadata, 1, .00001); got != 60*time.Second+time.Millisecond {
 		t.Fatal("jitter must round up", got)
 	}
-	if got := NextRetryAt(1, 120*time.Second, metadata, 0, 1); got != 125*time.Second {
+	if got := NextRetryAt(1, 120*time.Second, metadata, 0, 1); got != 121*time.Second {
 		t.Fatal("server should not dominate local", got)
 	}
-	if got := NextRetryAt(0, 0, Metadata{}, math.NaN(), math.Inf(1)); got != 5*time.Second {
+	if got := NextRetryAt(0, 0, Metadata{}, math.NaN(), math.Inf(1)); got != time.Second {
 		t.Fatal("NaN not bounded", got)
 	}
-	if got := NextRetryAt(1, 0, Metadata{}, -1, 0); got != 5*time.Second {
+	if got := NextRetryAt(1, 0, Metadata{}, -1, 0); got != time.Second {
 		t.Fatal("negative sample not bounded", got)
 	}
-	if got := NextRetryAt(1, 0, Metadata{}, 2, 0); got != 6*time.Second {
+	if got := NextRetryAt(1, 0, Metadata{}, 2, 0); got != 1200*time.Millisecond {
 		t.Fatal("large sample not bounded", got)
 	}
 	if got := NextRetryAt(1, time.Duration(math.MaxInt64-1), Metadata{}, 1, 0); got != time.Duration(math.MaxInt64) {

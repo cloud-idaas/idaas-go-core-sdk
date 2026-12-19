@@ -122,7 +122,7 @@ func TestTokenPolicySingleflightAndWaitTimeout(t *testing.T) {
 						close(entered)
 					}
 					<-release
-					return &RefreshResult[string]{Value: "new", ExpiresAt: now.Add(time.Hour)}, nil
+					return &RefreshResult[string]{Value: "new", PrefetchTime: now.Add(time.Minute), StaleTime: now.Add(2 * time.Minute), ExpiresAt: now.Add(time.Hour)}, nil
 				}, enums.StaleValueBehaviorRefresh).WithTokenPolicy(mode)
 				s.refreshLockWait = 5 * time.Millisecond
 				expiry := now.Add(-time.Second)
@@ -147,6 +147,9 @@ func TestTokenPolicySingleflightAndWaitTimeout(t *testing.T) {
 				close(release)
 				if err := <-leader; err != nil {
 					t.Fatal(err)
+				}
+				if got, err := s.Get(); err != nil || got.Value != "new" || atomic.LoadInt32(&calls) != 1 {
+					t.Fatal("waiter timeout interfered with shared refresh", err)
 				}
 			})
 		}
@@ -221,6 +224,7 @@ func TestTokenPolicyAsyncRejectionInvalidatesSnapshots(t *testing.T) {
 		Value: "old", PrefetchTime: start, StaleTime: start.Add(time.Minute), ExpiresAt: start.Add(2 * time.Minute),
 	}
 	s.cachedResult = old
+	s.successRevision = 1 // Simulate a previously committed token.
 	got, err := s.Get()
 	if got != old || err != nil {
 		close(release)

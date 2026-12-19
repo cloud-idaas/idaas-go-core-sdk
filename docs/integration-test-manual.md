@@ -89,7 +89,7 @@ JWT `alg/kid` 的解码结果不代表签名已验证。
 
 | 用例 | 开关／配置 | 验证内容 |
 | --- | --- | --- |
-| `TestLiveCacheFailurePolicies` | Basic 配置 | 真实拒绝下的 STRICT/LENIENT、硬过期及退避；加速期限钟不解除冷却 |
+| `TestLiveCacheFailurePolicies` | Basic 配置 | 真实 4xx 拒绝下的 STRICT/LENIENT 和过期前冷却，硬过期后用本地 503 验证抢救和再次冷却 |
 | `TestLiveCacheRecoveryAfterRejection` | Basic 配置 | 同一 Provider 在真实拒绝后自然等待首档冷却，再验证新票和恢复请求次数 |
 | `TestLiveRefreshWaitTimeoutAndCancellation`、`TestLiveConcurrentRefreshWithCanceledWaiters` | Basic 配置 | 共享等待及调用方取消 |
 | `TestLiveFactoryInitializationAndScopeRecovery` | 另需 `IDAAS_SECOND_SCOPE` | 初始化／新 scope 获取失败后的重试 |
@@ -98,7 +98,9 @@ JWT `alg/kid` 的解码结果不代表签名已验证。
 | `TestLiveFailureBackoffErrorMetadata` | `IDAAS_IT_FAILURE_DIAGNOSTIC=on` | 固定分类诊断，使用加速时钟 |
 
 加速缓存期限钟只用于进入刷新或过期窗口，失败冷却使用独立单调时钟。
-恢复用例自然等待首档5～6秒冷却，轮询等待冷却的超时界限为10秒（不含上游请求耗时）；
+本地冷却基准依次为 1、2、4、8、10 秒，另加 0–20% 正抖动。首次硬过期只重置本地限制及计数。
+`TestLiveCacheFailurePolicies` 在有效限流 `Retry-After` 未结束时验证无请求，否则只触发一次本地抢救，失败后立即重读不得再次请求。两种模式都不能拿到过期值。
+恢复用例自然等待首档 1–1.2 秒本地冷却，轮询上限为 10 秒（不含上游请求耗时），
 期间只接受退避错误，不通过 Invalidate 或重建 Provider 绕过冷却。
 
 ECS 自然刷新另设 `IDAAS_IT_ROTATION_SOURCE=ecs`、`IDAAS_IT_ECS=on`，

@@ -2,8 +2,33 @@
 
 ## [Unreleased]
 
+Target version **`v0.1.3-beta.0`**.
+
+### Error handling and migration
+
+- Honor the original `Retry-After` deadline across failed provider creation for the same non-default scope.
+- Account for the remaining token cooldown when scheduling throttled STS retries within the existing budgets.
+- Skip error fields of unsupported types so a later valid service code can determine the classification.
+- Redact custom transport errors on OAuth form requests. Use `errors.Is` and `errors.As` to inspect causes instead of matching error text or comparing error values directly.
+- Keep validated error codes, request IDs and HTTP status in refresh warnings when available. Omit raw error text.
+
+- Space out repeated successful renewals that expire earlier than the cached credential. Retain the original refresh points and publish rotated HUMAN refresh tokens with the selected assertion. Bind target exchanges to the issuing login across normal rotation. Preserve generic cache cooldown at expiry and report embedded POP 401 consistently in response metadata.
+- For throttled STS requests without valid credentials, a delayed wake-up consumes future backoff time but preserves the scheduled retry within the 3500 ms soft budget and existing deadlines.
+- Use `Classify`, `IsThrottling` and `IsRetryable` from `github.com/cloud-idaas/idaas-go-core-sdk/errors` to handle wrapped errors. OAuth diagnostics preserve bounded wire codes and request IDs, including `X-IDaaS-Request-Id`. Migrate checks for fallback strings such as `OAuth2Error` to the classification, status or typed protocol error. The 4xx/5xx boundary is unchanged. POP HTTP 200 with `code=401` and no expected payload is a 401 failure.
+- Allow up to four default-scope warmup attempts in `factory.Init` for throttling or transient failures. Equal Jitter adds up to 3.5 s of local backoff across three retries. A server delay can extend each wait to 5 s. Longer delays stop retries. Final failure returns an error and rolls back initialization. Disable retries in custom HTTP clients.
+- Share refresh work, retain valid tokens on ordinary renewal failure and reject expired or shorter-lived replacements. Only `LENIENT` permits fallback from `stale` onward. A cold failure permits another call unless a server delay applies. At hard expiry, reset local cooldown once and respect the server delay. A failed rescue restarts at 1 s.
+- Keep HUMAN logins across throttling and failover. Explicit application or scope denial blocks only the affected tokens. Check for same-login rotation before requiring reauthentication after a rejected Refresh Token.
+
+### User-Agent
+
+- Ignore malformed JSON types in User-Agent settings without relaxing TLS or timeout validation.
+- Standardize User-Agent with the initiating SDK first, independent package versions, runtime and OS details, and a 512-byte header budget.
+- Sanitize diagnostic labels and fall back safely for invalid overrides; keep shared Core token requests isolated from downstream components.
+
+### Refresh and transport
+
 - Coordinate credential refreshes and default GCP/Azure metadata acquisition across concurrent callers; cancelling one caller only stops its own wait.
-- Bound failed-refresh retries with monotonic backoff and valid server retry hints; recheck hard expiry before returning cached credentials.
+- Apply 1, 2, 4, 8, then 10 s of local cooldown plus 0–20% jitter. Honor valid `Retry-After` on throttling or HTTP 503/429 separately for up to 60 s.
 - Preserve typed, sanitized retry diagnostics without exposing internal retry scheduling helpers.
 - The Alibaba Cloud authentication plugin can reuse Core’s verified HTTP transport from warmup through refresh.
 - Explicit JSON `useHttpsProxy: false` selects a direct connection even when the environment proxy is enabled. Omit both proxy fields to use the environment setting.

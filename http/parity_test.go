@@ -122,13 +122,13 @@ func TestUserAgentConfigurationOnEveryPath(t *testing.T) {
 	defer func() { localHostname = old }()
 	localHostname = func() (string, error) { return "local-host", nil }
 	ua, err := BuildUserAgentWithConfiguration(nil)
-	if err != nil || !strings.Contains(ua, "hostname/local-host") || !strings.Contains(ua, "go/") {
+	if err != nil || !strings.HasPrefix(ua, "idaas-go-core-sdk/unknown Go/") || !strings.Contains(ua, "OS(") || !strings.Contains(ua, "hostname/local-host") {
 		t.Fatal(ua, err)
 	}
 	disabled := false
-	h := &config.HttpConfiguration{UserAgentHostnameEnabled: &disabled, UserAgentHostname: "alias", UserAgentApplicationName: "my app", UserAgentApplicationVersion: "2", UserAgentDeploymentEnvironment: "staging"}
+	h := &config.HttpConfiguration{UserAgentHostnameEnabled: &disabled, UserAgentHostname: "alias", UserAgentApplicationName: "my / app", UserAgentApplicationVersion: "2", UserAgentDeploymentEnvironment: "staging"}
 	ua, err = BuildUserAgentWithConfiguration(h)
-	if err != nil || strings.Contains(ua, "hostname/") || !strings.Contains(ua, "app/my%20app") || !strings.Contains(ua, "deployment/staging") {
+	if err != nil || strings.Contains(ua, "hostname/") || !strings.Contains(ua, "app/my-app") || !strings.Contains(ua, "app-version/2") || !strings.Contains(ua, "deployment/staging") {
 		t.Fatal(ua, err)
 	}
 	h.UserAgentHostnameEnabled = nil
@@ -141,14 +141,15 @@ func TestUserAgentConfigurationOnEveryPath(t *testing.T) {
 	if strings.Contains(ua, "hostname/") {
 		t.Fatal(ua)
 	}
-	localHostname = func() (string, error) { return "bad\n", nil }
+	localHostname = func() (string, error) { return "中文\n", nil }
 	ua, _ = BuildUserAgentWithConfiguration(nil)
 	if strings.Contains(ua, "hostname/") {
 		t.Fatal(ua)
 	}
-	h.UserAgentHostname = "bad\n"
-	if _, e := BuildUserAgentWithConfiguration(h); e == nil {
-		t.Fatal("invalid UA accepted")
+	h.UserAgentHostname = "bad\nhost"
+	ua, err = BuildUserAgentWithConfiguration(h)
+	if err != nil || !strings.Contains(ua, "hostname/badhost") || strings.ContainsAny(ua, "\r\n") {
+		t.Fatalf("expected non-blocking sanitized hostname, got ua=%q err=%v", ua, err)
 	}
 	delegate := &uaCapture{}
 	wrapped, e := WithUserAgentConfiguration(delegate, nil)
@@ -162,17 +163,21 @@ func TestUserAgentConfigurationOnEveryPath(t *testing.T) {
 	if headers["User-Agent"] != "" || delegate.last.Headers["User-Agent"] == "" {
 		t.Fatal("headers mutated or UA missing")
 	}
-	wrapped.Post("https://endpoint", map[string]string{"user-agent": "explicit"}, "body")
-	if delegate.last.Headers["user-agent"] != "explicit" || delegate.last.Headers["User-Agent"] != "" {
-		t.Fatal("explicit UA overwritten")
+	wrapped.Post("https://endpoint", map[string]string{"user-agent": "  explicit  "}, "body")
+	if delegate.last.Headers["User-Agent"] != "explicit" || delegate.last.Headers["user-agent"] != "" {
+		t.Fatalf("explicit UA not normalized: %#v", delegate.last.Headers)
+	}
+	wrapped.Post("https://endpoint", map[string]string{"user-agent": "bad\r\n"}, "body")
+	if !strings.HasPrefix(delegate.last.Headers["User-Agent"], "idaas-go-core-sdk/") || strings.ContainsAny(delegate.last.Headers["User-Agent"], "\r\n") {
+		t.Fatalf("invalid explicit UA did not fall back: %#v", delegate.last.Headers)
 	}
 	wrapped.Execute(&domain.HttpRequest{URL: "endpoint"})
 	wrapped.(ResourceCloser).CloseIdleConnections()
 	if !delegate.closed {
 		t.Fatal("closer not forwarded")
 	}
-	if _, e = WithUserAgentConfiguration(delegate, h); e == nil {
-		t.Fatal("invalid wrapper config")
+	if _, e = WithUserAgentConfiguration(delegate, h); e != nil {
+		t.Fatal("WithUserAgentConfiguration should not fail on sanitizable metadata", e)
 	}
 }
 
@@ -269,8 +274,101 @@ func TestDisabledHostnameDoesNotLookupOnDefaultClient(t *testing.T) {
 }
 
 func TestFinalUserAgentLengthAfterEscaping(t *testing.T) {
+	// Whitespace-only fields are trimmed and omitted without error.
 	c := &config.HttpConfiguration{UserAgentHostname: strings.Repeat(" ", 256), UserAgentApplicationName: strings.Repeat(" ", 256), UserAgentApplicationVersion: strings.Repeat(" ", 256), UserAgentDeploymentEnvironment: strings.Repeat(" ", 256)}
-	if _, e := BuildUserAgentWithConfiguration(c); e == nil {
-		t.Fatal("escaped UA exceeds header budget")
+	ua, e := BuildUserAgentWithConfiguration(c)
+	if e != nil || len(ua) > maxUserAgentLength {
+		t.Fatalf("whitespace UA failed: ua=%q err=%v", ua, e)
+	}
+
+	// Oversized valid diagnostic fields trigger reverse-priority dropping (deployment -> app-version -> app -> hostname).
+	long := &config.HttpConfiguration{
+		UserAgentHostname:              strings.Repeat("h", 128),
+		UserAgentApplicationName:       strings.Repeat("a", 128),
+		UserAgentApplicationVersion:    strings.Repeat("v", 128),
+		UserAgentDeploymentEnvironment: strings.Repeat("d", 128),
+	}
+	ua, e = BuildUserAgentWithConfiguration(long)
+	if e != nil {
+		t.Fatalf("BuildUserAgentWithConfiguration returned error: %v", e)
+	}
+	if len(ua) > maxUserAgentLength {
+		t.Fatalf("UA length %d exceeds %d: %q", len(ua), maxUserAgentLength, ua)
+	}
+	if !strings.HasPrefix(ua, "idaas-go-core-sdk/") || !strings.Contains(ua, "Go/") || !strings.Contains(ua, "OS(") {
+		t.Fatalf("base identity missing after truncation: %q", ua)
+	}
+	if strings.Contains(ua, "deployment/") {
+		t.Fatalf("deployment should have been dropped first: %q", ua)
+	}
+}
+
+func TestUserAgentOverrideAndSanitization(t *testing.T) {
+	old := localHostname
+	defer func() { localHostname = old }()
+	calls := 0
+	localHostname = func() (string, error) { calls++; return "host", nil }
+
+	// Valid override skips local hostname lookup and replaces default UA.
+	ua, err := BuildUserAgentWithConfiguration(&config.HttpConfiguration{UserAgent: "  custom-agent/2.0  "})
+	if err != nil || ua != "custom-agent/2.0" || calls != 0 {
+		t.Fatalf("valid override failed: ua=%q err=%v calls=%d", ua, err, calls)
+	}
+
+	// Invalid overrides fall back to default UA without error.
+	for _, bad := range []string{"   ", "bad\r\nua", "中文", strings.Repeat("x", 513)} {
+		ua, err = BuildUserAgentWithConfiguration(&config.HttpConfiguration{UserAgent: bad, UserAgentHostname: "fallback-host"})
+		if err != nil || !strings.HasPrefix(ua, "idaas-go-core-sdk/") || !strings.Contains(ua, "hostname/fallback-host") {
+			t.Fatalf("invalid override %q did not fall back cleanly: ua=%q err=%v", bad, ua, err)
+		}
+	}
+
+	// Field truncation & dash trimming.
+	ua, err = BuildUserAgentWithConfiguration(&config.HttpConfiguration{
+		UserAgentHostname:        "---host//name---",
+		UserAgentApplicationName: strings.Repeat("a", 127) + "-b",
+	})
+	if err != nil || !strings.Contains(ua, "hostname/host-name") || !strings.HasSuffix(ua, "app/"+strings.Repeat("a", 127)) {
+		t.Fatalf("sanitization mismatch: ua=%q err=%v", ua, err)
+	}
+}
+
+func TestDefaultHttpClient_InvalidExplicitUserAgentFallback(t *testing.T) {
+	var received []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = append([]string(nil), r.Header.Values(constants.HeaderUserAgent)...)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	client := NewDefaultHttpClient(1000, 5000)
+	_, err := client.Execute(&domain.HttpRequest{
+		Method: "GET",
+		URL:    server.URL,
+		Headers: map[string]string{
+			"user-agent": "bad\r\nheader",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	if len(received) != 1 || !strings.HasPrefix(received[0], "idaas-go-core-sdk/") {
+		t.Fatalf("expected single fallback User-Agent, got %#v", received)
+	}
+
+	received = nil
+	_, err = client.Execute(&domain.HttpRequest{
+		Method: "GET",
+		URL:    server.URL,
+		Headers: map[string]string{
+			"user-agent": "custom-lower/1.0",
+			"User-Agent": "bad\nupper",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	if len(received) != 1 || received[0] != "custom-lower/1.0" {
+		t.Fatalf("expected single valid explicit User-Agent, got %#v", received)
 	}
 }

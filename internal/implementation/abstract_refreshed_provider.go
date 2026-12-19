@@ -6,6 +6,7 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/cache"
 	"github.com/cloud-idaas/idaas-go-core-sdk/credential"
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
+	"github.com/cloud-idaas/idaas-go-core-sdk/internal/tokenrefresh"
 )
 
 // AbstractRefreshedCredentialProvider 抽象刷新凭证提供者 ( Layer3)
@@ -60,6 +61,12 @@ func (p *AbstractRefreshedCredentialProvider) GetCredentialWithContext(ctx conte
 	}
 	// Core responses remain private to the cache. Preserve opaque credential
 	// implementations used by generic providers and their existing ownership.
+	if grant, ok := result.Value.(*tokenrefresh.Grant); ok {
+		if tokenrefresh.Revoked(grant) || result.IsExpired() {
+			return nil, cache.ErrRefreshInvalidated
+		}
+		return grant.Clone(), err
+	}
 	if response, ok := result.Value.(*credential.IDaaSTokenResponse); ok {
 		return response.Clone(), err
 	}

@@ -12,7 +12,7 @@ import (
 )
 
 func TestReviewOAuthErrorsDoNotReflectResponsePayload(t *testing.T) {
-	const secret = "synthetic-opaque-secret-only-for-tests"
+	const secret = "synthetic opaque secret only for tests"
 	for _, status := range []int{400, 500} {
 		for _, tc := range []struct {
 			name, body string

@@ -152,14 +152,16 @@ func TestBackoffDiagnosticLimitsForeignErrors(t *testing.T) {
 
 func TestBackoffDiagnosticKeepsSafeOAuthCodes(t *testing.T) {
 	const requestID = "req-oauth-fixture"
-	const private = "offline-private-oauth-marker"
+	const private = "offline private oauth marker"
 	for _, tc := range []struct {
 		name, inputCode, wantCode string
 		status                    int
 	}{
 		{"EIAM client error", "invalid_client_credential", "invalid_client_credential", 400},
+		{"POP gateway throttling", "Throttling.User", "Throttling.User", 400},
 		{"known server error", "temporarily_unavailable", "temporarily_unavailable", 503},
-		{"unknown server error", private, constants.OAuth2Failed, 503},
+		{"bounded cloud server error", "UnauthorizedOperation", "UnauthorizedOperation", 500},
+		{"unbounded server error", private, constants.OAuth2Failed, 503},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			protocol := sdkerrors.NewOAuth2Error(tc.status, tc.inputCode, private, "", nil).WithRequestId(requestID)

@@ -49,7 +49,7 @@ func (f *IDaaSCredentialProviderFactory) createHumanFederatedProvider(cfg *confi
 		return nil, err
 	}
 	machine := implementation.NewIDaaSMachineCredentialProviderForScope(cfg, scope, effectiveStaleValueBehavior(cfg), client).
-		WithCredentialSources(source, nil, humanFederationSourceTimeout).WithLifecycleContext(baseCtx)
+		WithHumanAuthority(&source.Authority).WithCredentialSources(source, nil, humanFederationSourceTimeout).WithLifecycleContext(baseCtx)
 	ctx, cancel := context.WithTimeout(baseCtx, implementation.CredentialTimeout(cfg, true, humanFederationSourceTimeout))
 	defer cancel()
 	if _, err := machine.GetCredentialWithContext(ctx); err != nil {

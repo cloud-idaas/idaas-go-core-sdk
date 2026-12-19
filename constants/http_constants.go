@@ -9,9 +9,13 @@ const (
 	// HeaderCookie 用于 secureCheckRedirect 跨 host 重定向时剥离会话凭证。
 	HeaderCookie = "Cookie"
 
-	// HeaderXRequestId 服务端返回的请求 ID 响应头。
-	// 与 Java SDK 从响应体里读 request_id / RequestId 的做法互为补充：
-	// 新接口统一走响应头，老接口只有响应体，SDK 两边都读（见 domain.HttpResponse.RequestId）。
+	// HeaderXIDaaSRequestId IDaaS 服务端返回的标准请求 ID 响应头。
+	HeaderXIDaaSRequestId = "X-IDaaS-Request-Id"
+	// HeaderXAcsRequestId 阿里云 POP / OpenAPI 网关返回的请求 ID 响应头。
+	HeaderXAcsRequestId = "X-Acs-Request-Id"
+	// HeaderXRequestId 服务端返回的通用请求 ID 响应头。
+	// 与从响应体里读 request_id / RequestId / requestId 的做法互为补充：
+	// 优先读取响应体，缺失或非法时按响应头优先级回退（见 domain.HttpResponse.RequestId）。
 	HeaderXRequestId = "X-Request-Id"
 	// HeaderXRequestIdAlt 部分网关使用的变体写法。
 	HeaderXRequestIdAlt = "X-Ca-Request-Id"

@@ -2,7 +2,6 @@ package implementation
 
 import (
 	"context"
-	stderrors "errors"
 	"net/http"
 	"time"
 
@@ -26,6 +25,7 @@ import (
 type IDaaSMachineCredentialProvider struct {
 	*AbstractRefreshedCredentialProvider
 	config           *config.IDaaSClientConfig
+	authority        *tokenrefresh.Authority
 	httpClient       sdkhttp.HttpClient
 	pluginHTTPClient sdkhttp.HttpClient
 	pluginHTTPError  error
@@ -75,6 +75,10 @@ func NewIDaaSMachineCredentialProviderForScope(
 		if mcp.config.AuthnConfiguration.AuthnMethod == enums.TokenAuthnMethodPlugin {
 			pluginStartedAt = startedAt
 		}
+		grant, _ := cred.(*tokenrefresh.Grant)
+		if grant != nil {
+			cred = grant.IDaaSTokenResponse
+		}
 		response, err := normalizeCredential(cred, pluginStartedAt)
 		if err != nil {
 			return nil, err
@@ -84,6 +88,10 @@ func NewIDaaSMachineCredentialProviderForScope(
 		)
 		if err != nil {
 			return nil, err
+		}
+		if grant != nil {
+			grant.IDaaSTokenResponse = response
+			result.Value = grant
 		}
 		return &result, nil
 	}
@@ -103,29 +111,18 @@ func NewIDaaSMachineCredentialProviderForScope(
 	return mcp
 }
 
+// WithHumanAuthority shares revocation state only among this login's target providers.
+func (p *IDaaSMachineCredentialProvider) WithHumanAuthority(a *tokenrefresh.Authority) *IDaaSMachineCredentialProvider {
+	p.authority = a
+	return p
+}
+
+// Called only for the target client_credentials exchange. Generic status codes,
+// malformed scope input and assertion errors do not establish revocation.
 func isFederationRejection(err error) bool {
-	var serverErr *errors.ServerError
-	if stderrors.As(err, &serverErr) {
-		return false
-	}
-	var oauthErr *errors.OAuth2Error
-	if !stderrors.As(err, &oauthErr) || oauthErr == nil {
-		var httpErr *errors.HttpError
-		return stderrors.As(err, &httpErr) && httpErr != nil &&
-			(httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden)
-	}
-	switch oauthErr.HTTPStatus {
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return true
-	case http.StatusBadRequest:
-		switch oauthErr.OAuthCode {
-		case "access_denied", "unauthorized_client", "invalid_client", "invalid_grant", "invalid_scope",
-			"invalid_client_assertion", "invalid_client_assertion_type", "invalid_application_federated_credential_name",
-			"invalid_token", "insufficient_scope", "operation_denied_by_license":
-			return true
-		}
-	}
-	return false
+	c := errors.Classify(err)
+	return !c.IsRetryable && ((c.StatusCode == http.StatusForbidden && c.ErrorCode == "application_disabled") ||
+		(c.StatusCode == http.StatusNotFound && c.ErrorCode == "scope_not_found"))
 }
 
 func normalizeCredential(value credential.IDaaSCredential, startedAt time.Time) (*credential.IDaaSTokenResponse, error) {
@@ -290,8 +287,17 @@ func (p *IDaaSMachineCredentialProvider) getOidcCredential(ctx context.Context) 
 // getOidcCredentialForDeployEnv 根据 deployEnv 路由到具体的 OIDC token provider (ctx 透传)
 func (p *IDaaSMachineCredentialProvider) getOidcCredentialForDeployEnv(ctx context.Context, deployEnv enums.ClientDeployEnvironmentEnum) (credential.IDaaSCredential, error) {
 	var oidcToken string
+	var grant *tokenrefresh.Grant
 	var err error
+	source, human := p.oidcSource.(*authentication.HumanFederatedOidcTokenProvider)
 	switch {
+	case human && p.authority == &source.Authority:
+		sourceCtx, cancel := sourceContext(ctx, p.config, p.sourceTimeout)
+		oidcToken, grant, err = source.GetAssertionForExchange(sourceCtx, p.config.ClientId, p.scope)
+		if err == nil {
+			err = sourceCtx.Err()
+		}
+		cancel()
 	case p.oidcSource != nil:
 		oidcToken, err = fetchCustomAssertion(ctx, p.config, p.oidcSource, p.pkcs7Source, p.sourceTimeout)
 	case p.metadataOwner != nil:
@@ -301,6 +307,12 @@ func (p *IDaaSMachineCredentialProvider) getOidcCredentialForDeployEnv(ctx conte
 	}
 	if err != nil {
 		return nil, err
+	}
+	if grant == nil && p.authority != nil {
+		grant = p.authority.Begin(p.config.ClientId, p.scope)
+	}
+	if grant != nil && tokenrefresh.Revoked(grant) {
+		return nil, cache.ErrRefreshInvalidated
 	}
 	tokenResp, err := oauth2.NewOAuth2TokenUtil(p.httpClient).GetTokenWithOIDCFederatedCredentialWithContext(
 		ctx,
@@ -312,9 +324,20 @@ func (p *IDaaSMachineCredentialProvider) getOidcCredentialForDeployEnv(ctx conte
 	)
 	if err != nil {
 		if p.config.AuthnConfiguration.IdentityType == enums.AuthenticationIdentityHuman && isFederationRejection(err) {
+			if grant != nil {
+				if errors.Classify(err).ErrorCode == "application_disabled" {
+					grant.RevokeApplication()
+				} else {
+					grant.RevokeScope()
+				}
+			}
 			return nil, tokenrefresh.Rejection{Cause: err}
 		}
 		return nil, err
+	}
+	if grant != nil {
+		grant.IDaaSTokenResponse = tokenResp
+		return grant, nil
 	}
 	return tokenResp, nil
 }

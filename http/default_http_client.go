@@ -318,14 +318,15 @@ func (c *DefaultHttpClient) executeContext(ctx context.Context, request *domain.
 
 	// Apply explicit headers before constructing the default User-Agent. This
 	// avoids collecting hostname metadata when a configured/explicit UA omits it.
-	explicitUA := false
 	for k, v := range request.Headers {
-		req.Header.Set(k, v)
 		if strings.EqualFold(k, constants.HeaderUserAgent) {
-			explicitUA = true
+			continue
 		}
+		req.Header.Set(k, v)
 	}
-	if !explicitUA {
+	if explicitUA, hasExplicit := resolveExplicitUserAgent(request.Headers); hasExplicit && explicitUA != "" {
+		req.Header.Set(constants.HeaderUserAgent, explicitUA)
+	} else {
 		req.Header.Set(constants.HeaderUserAgent, BuildUserAgent())
 	}
 

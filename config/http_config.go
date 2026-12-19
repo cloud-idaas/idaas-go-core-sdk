@@ -20,6 +20,7 @@ type HttpConfiguration struct {
 	ConnectTimeout                 int    `json:"connectTimeout"` // 毫秒，0 = 未设置（Defaulting 阶段补默认 5000）
 	ReadTimeout                    int    `json:"readTimeout"`    // 毫秒，0 = 未设置（Defaulting 阶段补默认 10000）
 	UnsafeIgnoreSSLCert            bool   `json:"unsafeIgnoreSslCert,omitempty"`
+	UserAgent                      string `json:"userAgent,omitempty"`
 	UserAgentHostnameEnabled       *bool  `json:"userAgentHostnameEnabled,omitempty"`
 	UserAgentHostname              string `json:"userAgentHostname,omitempty"`
 	UserAgentApplicationName       string `json:"userAgentApplicationName,omitempty"`
@@ -51,20 +52,34 @@ func (h *HttpConfiguration) ApplyDefaults() {
 	}
 }
 
-// httpConfigurationAlias 用于 UnmarshalJSON 时先解码到 alias（tag 全部为 string），
+// httpConfigurationAlias 保留诊断字段原始 JSON，单独处理类型错误，
 // 再手动赋值，避免二次 UnmarshalJSON 递归。
 type httpConfigurationAlias struct {
-	UserAgentHostnameEnabled       *bool  `json:"userAgentHostnameEnabled,omitempty"`
-	UserAgentHostname              string `json:"userAgentHostname,omitempty"`
-	UserAgentApplicationName       string `json:"userAgentApplicationName,omitempty"`
-	UserAgentApplicationVersion    string `json:"userAgentApplicationVersion,omitempty"`
-	UserAgentDeploymentEnvironment string `json:"userAgentDeploymentEnvironment,omitempty"`
+	UserAgent                      json.RawMessage `json:"userAgent,omitempty"`
+	UserAgentHostnameEnabled       json.RawMessage `json:"userAgentHostnameEnabled,omitempty"`
+	UserAgentHostname              json.RawMessage `json:"userAgentHostname,omitempty"`
+	UserAgentApplicationName       json.RawMessage `json:"userAgentApplicationName,omitempty"`
+	UserAgentApplicationVersion    json.RawMessage `json:"userAgentApplicationVersion,omitempty"`
+	UserAgentDeploymentEnvironment json.RawMessage `json:"userAgentDeploymentEnvironment,omitempty"`
 
 	ConnectTimeout      int             `json:"connectTimeout"`
 	ReadTimeout         int             `json:"readTimeout"`
 	UnsafeIgnoreSSLCert json.RawMessage `json:"unsafeIgnoreSslCert,omitempty"`
 	// 旧 tag：unsafeIgnoreSSLCert（大小写不同），命中时打 WARN 提示迁移。
 	LegacyUnsafeIgnoreSSLCert json.RawMessage `json:"unsafeIgnoreSSLCert,omitempty"`
+}
+
+// Diagnostic fields must not prevent unrelated authentication settings from loading.
+func readUserAgentField(raw json.RawMessage, target interface{}) bool {
+	if len(raw) == 0 || string(raw) == "null" {
+		return true
+	}
+	if err := json.Unmarshal(raw, target); err != nil {
+		logger.Default().Warn(context.Background(), "Ignoring invalid User-Agent configuration type",
+			"event", "http.userAgent.invalidType")
+		return false
+	}
+	return true
 }
 
 // UnmarshalJSON 实现 的双向兼容反序列化。
@@ -80,11 +95,23 @@ func (h *HttpConfiguration) UnmarshalJSON(data []byte) error {
 	h.ConnectTimeout = alias.ConnectTimeout
 	h.ReadTimeout = alias.ReadTimeout
 	h.UnsafeIgnoreSSLCert = false
-	h.UserAgentHostnameEnabled = alias.UserAgentHostnameEnabled
-	h.UserAgentHostname = alias.UserAgentHostname
-	h.UserAgentApplicationName = alias.UserAgentApplicationName
-	h.UserAgentApplicationVersion = alias.UserAgentApplicationVersion
-	h.UserAgentDeploymentEnvironment = alias.UserAgentDeploymentEnvironment
+	// Reset fields when decoding into a reused configuration.
+	var diagnostics HttpConfiguration
+	readUserAgentField(alias.UserAgent, &diagnostics.UserAgent)
+	readUserAgentField(alias.UserAgentHostname, &diagnostics.UserAgentHostname)
+	readUserAgentField(alias.UserAgentApplicationName, &diagnostics.UserAgentApplicationName)
+	readUserAgentField(alias.UserAgentApplicationVersion, &diagnostics.UserAgentApplicationVersion)
+	readUserAgentField(alias.UserAgentDeploymentEnvironment, &diagnostics.UserAgentDeploymentEnvironment)
+	if !readUserAgentField(alias.UserAgentHostnameEnabled, &diagnostics.UserAgentHostnameEnabled) {
+		// Never enable hostname collection on a malformed opt-out.
+		diagnostics.UserAgentHostnameEnabled = new(bool)
+	}
+	h.UserAgent = diagnostics.UserAgent
+	h.UserAgentHostnameEnabled = diagnostics.UserAgentHostnameEnabled
+	h.UserAgentHostname = diagnostics.UserAgentHostname
+	h.UserAgentApplicationName = diagnostics.UserAgentApplicationName
+	h.UserAgentApplicationVersion = diagnostics.UserAgentApplicationVersion
+	h.UserAgentDeploymentEnvironment = diagnostics.UserAgentDeploymentEnvironment
 
 	// 新 tag 优先
 	if len(alias.UnsafeIgnoreSSLCert) > 0 {

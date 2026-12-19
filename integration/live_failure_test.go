@@ -5,6 +5,7 @@ package integration
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"os"
 	"sync"
@@ -20,11 +21,12 @@ import (
 	sdkerrors "github.com/cloud-idaas/idaas-go-core-sdk/errors"
 	"github.com/cloud-idaas/idaas-go-core-sdk/factory"
 	sdkhttp "github.com/cloud-idaas/idaas-go-core-sdk/http"
+	internalretry "github.com/cloud-idaas/idaas-go-core-sdk/internal/retry"
 	"github.com/cloud-idaas/idaas-go-core-sdk/provider"
 )
 
-// Only the cache clock is accelerated. Tokens and OAuth rejection responses are
-// obtained from the configured real endpoint; the server TTL is never changed.
+// Only the cache clock is accelerated. Tokens and OAuth rejections come from
+// the configured endpoint. The hard-expiry probe uses a local 503 response.
 // These tests must remain sequential because cache.SetClock is process global.
 type liveCacheClock struct{ nanos int64 }
 
@@ -33,12 +35,14 @@ func (c *liveCacheClock) set(now time.Time) { atomic.StoreInt64(&c.nanos, now.Un
 
 type liveFaultClient struct {
 	sdkhttp.HttpClient
-	mu         sync.Mutex
-	reject     bool
-	gate       <-chan struct{}
-	entered    chan struct{}
-	requests   int
-	rejections int
+	mu          sync.Mutex
+	reject      bool
+	gate        <-chan struct{}
+	entered     chan struct{}
+	requests    int
+	rejections  int
+	retryAt     time.Duration
+	localRescue bool
 }
 
 func (c *liveFaultClient) Execute(r *domain.HttpRequest) (*domain.HttpResponse, error) {
@@ -48,7 +52,12 @@ func (c *liveFaultClient) ExecuteContext(ctx context.Context, r *domain.HttpRequ
 	c.mu.Lock()
 	reject, gate, entered := c.reject, c.gate, c.entered
 	c.requests++
+	localRescue := c.localRescue
 	c.mu.Unlock()
+	if localRescue {
+		// Probe the cache boundary without sending another invalid credential.
+		return &domain.HttpResponse{StatusCode: 503}, nil
+	}
 	if entered != nil {
 		select {
 		case entered <- struct{}{}:
@@ -73,7 +82,15 @@ func (c *liveFaultClient) ExecuteContext(ctx context.Context, r *domain.HttpRequ
 	}
 	response, err := c.HttpClient.ExecuteContext(ctx, r)
 	if reject && response != nil && response.StatusCode >= 400 && response.StatusCode < 500 {
+		var rejection sdkerrors.OAuth2Error
+		_ = json.Unmarshal(response.Body, &rejection)
+		rejection.HTTPStatus = response.StatusCode
+		var deadline time.Duration
+		if sdkerrors.IsThrottling(&rejection) {
+			deadline, _ = internalretry.Snapshot(response.StatusCode, response.Headers).NotBefore()
+		}
 		c.mu.Lock()
+		c.retryAt = deadline
 		c.rejections++
 		c.mu.Unlock()
 	}
@@ -149,13 +166,31 @@ func TestLiveCacheFailurePolicies(t *testing.T) {
 			if client.count() != count {
 				t.Fatal("failure backoff did not suppress another token request")
 			}
+			if client.rejectionCount() == 0 {
+				t.Fatal("expected a live 4xx rejection before expiry")
+			}
+			client.mu.Lock()
+			client.localRescue = true
+			retryAt := client.retryAt
+			client.mu.Unlock()
 			clock.set(first.ExpirationTime())
+			restricted := internalretry.MonotonicNow() < retryAt
 			got, err = p.GetCredential()
 			if got != nil || err == nil {
 				t.Fatal("expired cached token was delivered after refresh rejection")
 			}
-			if client.count() != count {
-				t.Fatal("expiry bypassed active failure backoff")
+			if restricted {
+				if client.count() != count || !errors.Is(err, cache.ErrRefreshInBackoff) {
+					t.Fatal("expiry bypassed the server retry deadline")
+				}
+				return
+			}
+			if client.count() != count+1 || sdkerrors.Classify(err).StatusCode != 503 {
+				t.Fatal("expected one rescue refresh at hard expiry")
+			}
+			got, err = p.GetCredential()
+			if got != nil || !errors.Is(err, cache.ErrRefreshInBackoff) || client.count() != count+1 {
+				t.Fatal("a repeated read bypassed the failed rescue cooldown")
 			}
 		})
 	}

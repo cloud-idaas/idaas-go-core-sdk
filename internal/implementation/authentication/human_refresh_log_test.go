@@ -91,6 +91,8 @@ func TestHumanRefreshLogsOmitCredentialsAndPreserveRouting(t *testing.T) {
 				userCodeHandler:     func(string, string) {},
 				httpClient:          client, oauth2Util: oauth2.NewOAuth2TokenUtil(client),
 			}
+			defer p.Close()
+			p.sessionID = t.Name()
 			past := time.Now().Add(-time.Hour)
 			expired := past.Add(time.Minute).Unix()
 			seed := &credential.IDaaSTokenResponse{
@@ -109,8 +111,8 @@ func TestHumanRefreshLogsOmitCredentialsAndPreserveRouting(t *testing.T) {
 			result, err := p.refresh(context.Background())
 			switch tc.outcome {
 			case "transient":
-				if result != nil || !errors.Is(err, transportFailure) || !strings.Contains(err.Error(), refreshToken) {
-					t.Fatal("transient failure must preserve the original explicit diagnostic")
+				if result != nil || !errors.Is(err, transportFailure) || strings.Contains(err.Error(), refreshToken) {
+					t.Fatal("transient failure must retain its cause without displaying the refresh token")
 				}
 			case "invalid_grant":
 				if result != nil || !errors.Is(err, deviceFailure) {

@@ -8,6 +8,24 @@ import (
 	"github.com/cloud-idaas/idaas-go-core-sdk/enums"
 )
 
+func TestUserAgentJSONTypeFallback(t *testing.T) {
+	for _, value := range []string{"[]", "{}", "123", "true"} {
+		h := HttpConfiguration{UserAgent: "old"}
+		input := `{"userAgent":` + value + `,"userAgentHostnameEnabled":"false","userAgentApplicationName":[],"readTimeout":4000}`
+		if err := json.Unmarshal([]byte(input), &h); err != nil {
+			t.Fatal(err)
+		}
+		if h.UserAgent != "" || h.UserAgentApplicationName != "" || h.UserAgentHostnameEnabled == nil || *h.UserAgentHostnameEnabled || h.ReadTimeout != 4000 {
+			t.Fatal("invalid diagnostic settings were not isolated")
+		}
+	}
+	for _, field := range []string{"unsafeIgnoreSslCert", "readTimeout"} {
+		if json.Unmarshal([]byte(`{"userAgent":{},"`+field+`":[]}`), &HttpConfiguration{}) == nil {
+			t.Fatal("must reject invalid " + field)
+		}
+	}
+}
+
 func TestParityFailureModes(t *testing.T) {
 	for _, tt := range []struct {
 		mode  enums.FailureMode
@@ -71,19 +89,20 @@ func TestParityScopeAndSources(t *testing.T) {
 }
 func TestParityHTTPMetadataClone(t *testing.T) {
 	var h HttpConfiguration
-	raw := `{"connectTimeout":2000,"readTimeout":60000,"unsafeIgnoreSSLCert":true,"userAgentHostnameEnabled":false,"userAgentHostname":"host","userAgentApplicationName":"app","userAgentApplicationVersion":"1","userAgentDeploymentEnvironment":"test"}`
+	raw := `{"connectTimeout":2000,"readTimeout":60000,"unsafeIgnoreSSLCert":true,"userAgent":"custom/1.0","userAgentHostnameEnabled":false,"userAgentHostname":"host","userAgentApplicationName":"app","userAgentApplicationVersion":"1","userAgentDeploymentEnvironment":"test"}`
 	if err := json.Unmarshal([]byte(raw), &h); err != nil {
 		t.Fatal(err)
 	}
-	if h.UserAgentHostnameEnabled == nil || *h.UserAgentHostnameEnabled || !h.UnsafeIgnoreSSLCert || h.UserAgentApplicationVersion != "1" {
+	if h.UserAgent != "custom/1.0" || h.UserAgentHostnameEnabled == nil || *h.UserAgentHostnameEnabled || !h.UnsafeIgnoreSSLCert || h.UserAgentApplicationVersion != "1" {
 		t.Fatalf("lost fields %#v", h)
 	}
 	c := validBaseConfig()
 	c.HttpConfiguration = &h
 	clone := c.Clone()
+	clone.HttpConfiguration.UserAgent = "mutated/2.0"
 	*clone.HttpConfiguration.UserAgentHostnameEnabled = true
 	clone.AuthnConfiguration.PluginName = "other"
-	if *c.HttpConfiguration.UserAgentHostnameEnabled || c.AuthnConfiguration.PluginName != "" {
+	if h.UserAgent != "custom/1.0" || *c.HttpConfiguration.UserAgentHostnameEnabled || c.AuthnConfiguration.PluginName != "" {
 		t.Fatal("clone aliases source")
 	}
 	if (*IDaaSClientConfig)(nil).Clone() != nil {
@@ -94,6 +113,16 @@ func TestParityHTTPMetadataClone(t *testing.T) {
 		if ValidateUserAgentConfiguration(&h) == nil {
 			t.Fatal("illegal UA accepted")
 		}
+	}
+	// ConfigValidator must remain non-blocking for malformed UA metadata or override.
+	nonBlocking := validBaseConfig()
+	nonBlocking.HttpConfiguration = &HttpConfiguration{
+		UserAgent:                "bad\r\noverride",
+		UserAgentHostname:        "bad\r\nhost",
+		UserAgentApplicationName: "中文",
+	}
+	if err := NewConfigValidator().Validate(nonBlocking); err != nil {
+		t.Fatalf("ConfigValidator should not block malformed UA metadata: %v", err)
 	}
 }
 

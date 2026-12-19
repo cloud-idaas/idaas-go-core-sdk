@@ -2,7 +2,9 @@ package cache
 
 import (
 	"context"
+	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cloud-idaas/idaas-go-core-sdk/constants"
@@ -45,6 +47,41 @@ type CachedResultSupplier[T any] struct {
 	rejectedRefresh     backoffDiagnostic // An authoritative denial invalidated the cached token; retain only a safe snapshot.
 	prefetchStrategy    PrefetchStrategy  // 可选预取策略 (接通 cache/strategy)
 	scope               string            // 绑定的 scope，在 RefreshEvent 中携带
+
+	retained                 retainedInterval
+	serverRetryAt            time.Duration // Independent of local backoff: survives hard expiry.
+	renewalFailure           bool          // Only pre-expiry failures are reset on the first rescue.
+	coldStartThrottlingRetry bool          // 无可用未过期缓存遇限流时，是否在单飞内部执行最多 3 次短退避重试（默认 false）
+	retrySleeper             func(context.Context, time.Duration) error
+}
+
+// A shorter-lived successful renewal is not a failure. Preserve the original
+// refresh points and suppress duplicate attempts even under STRICT.
+type retainedInterval struct {
+	count    uint32
+	until    time.Duration
+	prefetch bool
+}
+
+func (s *CachedResultSupplier[T]) retainingLocked() bool {
+	if s.retained.count == 0 || s.cachedResult == nil || tokenrefresh.Revoked(s.cachedResult.Value) {
+		return false
+	}
+	now := s.nowLocked()
+	return now.Before(s.cachedResult.ExpiresAt) &&
+		(!s.retained.prefetch || now.Before(s.cachedResult.StaleTime)) &&
+		s.monotonicNow() < s.retained.until
+}
+
+func (s *CachedResultSupplier[T]) resetExpiryLocked() {
+	if s.retained.count != 0 && !s.nowLocked().Before(s.cachedResult.ExpiresAt) {
+		s.retained = retainedInterval{}
+	}
+	if s.isPreExpiryRescueEligibleLocked() {
+		s.renewalFailure = false
+		s.consecutiveFailures = 0
+		s.retryAt = s.serverRetryAt
+	}
 }
 
 type RefreshEventKind string
@@ -110,10 +147,13 @@ func emitRefreshEventSafe(ev RefreshEvent) {
 // done 由 closeDone 幂等关闭(sync.Once 守卫),避免双关 panic。
 // result/err 在 commitRefresh 持锁写入,waiter 在 done 关闭后无锁读取。
 type inflightCall[T any] struct {
-	done   chan struct{}
-	once   sync.Once
-	result *RefreshResult[T]
-	err    error
+	tokenLimit tokenCooldown // Snapshot from the last STS attempt only.
+	prefetch   bool          // Stage at admission, even if a prefetch finishes after stale.
+	renewal    bool          // Snapshot before the request, even if the response arrives after expiry.
+	done       chan struct{}
+	once       sync.Once
+	result     *RefreshResult[T]
+	err        error
 }
 
 // closeDone 幂等关闭 done channel。
@@ -125,7 +165,7 @@ func (c *inflightCall[T]) closeDone() {
 	})
 }
 
-// defaultRefreshLockWait 刷新锁等待上限 (对齐 Java/Python 5s)。
+// defaultRefreshLockWait 是 Go 等待共享刷新结果的原有软上限。
 const defaultRefreshLockWait = 5 * time.Second
 
 // defaultAsyncRefreshTimeout 后台刷新整体超时。HTTP 层 connect/read 超时各自上限 60s，
@@ -304,7 +344,17 @@ func (s *CachedResultSupplier[T]) getWithContext(ctx context.Context, includeCau
 	gen, tokenPolicy := s.generation, s.tokenPolicy
 	s.mu.RUnlock()
 	if tokenPolicy {
-		return s.getToken(ctx, includeCause)
+		result, err := s.getToken(ctx, includeCause)
+		if err != nil {
+			if hint, ok := ctx.Value(tokenCooldownKey{}).(*atomic.Value); ok {
+				s.mu.RLock()
+				if gen == s.generation {
+					hint.Store(tokenCooldown{until: s.backoffDeadlineLocked(), server: s.serverRetryAt})
+				}
+				s.mu.RUnlock()
+			}
+		}
+		return result, err
 	}
 	result, err := s.getGeneric(ctx, includeCause)
 	if err != nil || result == nil {
@@ -426,8 +476,22 @@ func (s *CachedResultSupplier[T]) inStaleBackoff() bool {
 	return s.inStaleBackoffLocked()
 }
 
+func (s *CachedResultSupplier[T]) isPreExpiryRescueEligibleLocked() bool {
+	return s.renewalFailure &&
+		s.rejectedRefresh == nil &&
+		s.cachedResult != nil &&
+		!s.nowLocked().Before(s.cachedResult.ExpiresAt)
+}
+
 func (s *CachedResultSupplier[T]) inStaleBackoffLocked() bool {
-	return s.consecutiveFailures > 0 && s.monotonicNow() < s.retryAt
+	return s.monotonicNow() < s.backoffDeadlineLocked()
+}
+
+func (s *CachedResultSupplier[T]) backoffDeadlineLocked() time.Duration {
+	if s.isPreExpiryRescueEligibleLocked() {
+		return s.serverRetryAt
+	}
+	return s.retryAt
 }
 
 func (s *CachedResultSupplier[T]) backoffError(includeCause bool) error {
@@ -518,7 +582,7 @@ func (s *CachedResultSupplier[T]) doRefreshFor(ctx context.Context, generation, 
 	// committed but already stale token still requires a synchronous refresh.
 	if cached := s.cachedResult; cached != nil {
 		now := s.nowLocked()
-		valid := now.Before(cached.ExpiresAt)
+		valid := now.Before(cached.ExpiresAt) && !tokenrefresh.Revoked(cached.Value)
 		if s.tokenPolicy || s.staleBehavior == enums.StaleValueBehaviorRefresh {
 			valid = valid && now.Before(cached.StaleTime)
 		}
@@ -531,6 +595,7 @@ func (s *CachedResultSupplier[T]) doRefreshFor(ctx context.Context, generation, 
 		s.mu.Unlock()
 		return s.waitInflight(ctx, call)
 	}
+	s.resetExpiryLocked()
 	if err := s.backoffErrorLocked(includeCause); err != nil {
 		if s.rejectedRefresh != nil {
 			err = s.rejectedRefresh()
@@ -539,7 +604,12 @@ func (s *CachedResultSupplier[T]) doRefreshFor(ctx context.Context, generation, 
 		return nil, err
 	}
 
-	call := &inflightCall[T]{done: make(chan struct{})}
+	if s.retainingLocked() {
+		cached := s.cachedResult
+		s.mu.Unlock()
+		return cached, nil
+	}
+	call := &inflightCall[T]{done: make(chan struct{}), prefetch: s.cachedResult != nil && s.nowLocked().Before(s.cachedResult.StaleTime)}
 	s.ongoingRefresh = call
 	myGeneration := s.generation
 	// 在锁内快照 asyncTimeout 与 baseCtx,避免释放锁后 goroutine 读取与
@@ -624,7 +694,11 @@ func (s *CachedResultSupplier[T]) runRefreshAndCommit(
 	}
 	refreshCtx, cancel := context.WithTimeout(baseCtx, asyncTimeout)
 	defer cancel()
-	result, err := s.safeRefresh(refreshCtx)
+	s.mu.RLock()
+	call.renewal = (s.tokenPolicy || s.coldStartThrottlingRetry) && s.cachedResult != nil && s.nowLocked().Before(s.cachedResult.ExpiresAt)
+	sts := s.coldStartThrottlingRetry
+	s.mu.RUnlock()
+	result, err := s.refreshWithOptionalColdThrottlingRetry(refreshCtx, myGeneration, sts, call)
 	if _, rejected := err.(tokenrefresh.Rejection); refreshCtx.Err() != nil && !rejected {
 		// A visible HTTP response may already have fixed an absolute server
 		// deadline before reading its body exceeded this worker's budget.
@@ -733,7 +807,11 @@ func (s *CachedResultSupplier[T]) triggerAsyncRefreshFor(generation, revision ui
 	// 持锁等待会与读路径 RLock 互斥,拖慢热路径)。
 	s.mu.RLock()
 	ps := s.prefetchStrategy
+	retaining := s.retainingLocked()
 	s.mu.RUnlock()
+	if retaining {
+		return
+	}
 	if ps != nil {
 		ps.Prefetch(func() {
 			s.prefetchRefreshFor(generation, revision, false)
@@ -765,7 +843,8 @@ func (s *CachedResultSupplier[T]) doAsyncRefreshFor(generation, revision uint64)
 // The strategy owns scheduling when configured; the built-in path detaches.
 func (s *CachedResultSupplier[T]) prefetchRefreshFor(generation, revision uint64, asynchronous bool) {
 	s.mu.Lock()
-	if generation != s.generation || revision != s.successRevision || s.ongoingRefresh != nil || s.rejectedRefresh != nil || s.inStaleBackoffLocked() || (s.baseCtx != nil && s.baseCtx.Err() != nil) {
+	s.resetExpiryLocked()
+	if s.retainingLocked() || generation != s.generation || revision != s.successRevision || s.ongoingRefresh != nil || s.rejectedRefresh != nil || s.inStaleBackoffLocked() || (s.baseCtx != nil && s.baseCtx.Err() != nil) {
 		s.mu.Unlock()
 		return
 	}
@@ -773,7 +852,7 @@ func (s *CachedResultSupplier[T]) prefetchRefreshFor(generation, revision uint64
 		s.mu.Unlock()
 		return
 	}
-	call := &inflightCall[T]{done: make(chan struct{})}
+	call := &inflightCall[T]{done: make(chan struct{}), prefetch: s.cachedResult != nil && s.nowLocked().Before(s.cachedResult.StaleTime)}
 	s.ongoingRefresh = call
 	myGeneration := s.generation
 	// 在锁内快照 asyncRefreshTimeout 与 baseCtx,避免 goroutine 读取与
@@ -802,6 +881,72 @@ func (s *CachedResultSupplier[T]) prefetchRefreshFor(generation, revision uint64
 	}
 }
 
+func (s *CachedResultSupplier[T]) scheduleFailureLocked(metadata retry.Metadata, throttled bool, call *inflightCall[T]) {
+	now := s.monotonicNow()
+	server, hinted := metadata.NotBefore()
+	if call.tokenLimit.server > 0 {
+		// The token cache already capped the response when it first saw it.
+		// A later STS lookup cannot start another minute from the same hint.
+		server, hinted = call.tokenLimit.server, true
+	}
+	s.renewalFailure = call.renewal
+	if !s.tokenPolicy && !s.coldStartThrottlingRetry {
+		// Preserve the legacy scheduling policy of unrelated generic suppliers.
+		s.renewalFailure = false
+		s.retryAt = internalretry.NextRetryAt(uint32(s.consecutiveFailures), now, metadata, s.retryRandom(), s.retryRandom())
+		return
+	}
+	s.serverRetryAt = 0
+	if hinted && server > now && (throttled || metadata.HTTPStatus() == 429 || metadata.HTTPStatus() == 503) {
+		if server-now > time.Minute {
+			server = now + time.Minute
+		}
+		s.serverRetryAt = server
+	}
+	s.retryAt = s.serverRetryAt
+	if s.cachedResult == nil && s.successRevision == 0 {
+		// No local delay between failed cold rounds.
+		return
+	}
+	local := internalretry.NextRetryAt(uint32(s.consecutiveFailures), now, retry.Metadata{}, s.retryRandom(), 0)
+	if local > s.retryAt {
+		s.retryAt = local
+	}
+}
+
+// storeSuccessLocked publishes the selected value and its supplier metadata
+// together. Personal sessions may already carry a retained assertion paired
+// with a newly rotated refresh token.
+func (s *CachedResultSupplier[T]) storeSuccessLocked(result *RefreshResult[T], prefetch bool) *RefreshResult[T] {
+	current := s.cachedResult
+	personal, human := any(result.Value).(tokenrefresh.Personal)
+	keep := current != nil && !tokenrefresh.Revoked(current.Value) && s.nowLocked().Before(current.ExpiresAt) &&
+		(result.ExpiresAt.Before(current.ExpiresAt) || (human && personal.Retained && result.ExpiresAt.Equal(current.ExpiresAt)))
+	if keep {
+		if !s.tokenPolicy && !s.coldStartThrottlingRetry {
+			return current
+		}
+		if s.retained.count < 5 {
+			s.retained.count++
+		}
+		s.retained.until = internalretry.NextRetryAt(s.retained.count, s.monotonicNow(), retry.Metadata{}, s.retryRandom(), 0)
+		s.retained.prefetch = prefetch
+		if human && personal.Retained && result.ExpiresAt.Equal(current.ExpiresAt) {
+			result.PrefetchTime, result.StaleTime = current.PrefetchTime, current.StaleTime
+		} else {
+			result = current
+		}
+	} else {
+		s.retained = retainedInterval{}
+	}
+	s.cachedResult = result
+	s.successRevision++
+	if human && result != current {
+		personal.Publish()
+	}
+	return result
+}
+
 // commitRefresh 统一回填函数。
 //
 // generation 校验：若 generation 不匹配（说明期间发生过 Invalidate），丢弃本次结果。
@@ -821,15 +966,19 @@ func (s *CachedResultSupplier[T]) commitRefresh(
 ) {
 	var events []RefreshEvent
 	var details backoffDiagnostic
+	throttled := errors.IsThrottling(err)
 	metadata := retry.FromError(err)
 	switch err.(type) {
 	case tokenrefresh.Rejection, *errors.ConfigError:
 		metadata = retry.Metadata{}
-	}
-	switch metadata.HTTPStatus() {
-	case 408, 429, 500, 502, 503, 504:
 	default:
-		metadata = retry.Metadata{}
+		switch metadata.HTTPStatus() {
+		case 408, 429, 500, 502, 503, 504:
+		default:
+			if !throttled {
+				metadata = retry.Metadata{}
+			}
+		}
 	}
 	if err != nil {
 		if rejected, ok := err.(tokenrefresh.Rejection); ok {
@@ -846,15 +995,18 @@ func (s *CachedResultSupplier[T]) commitRefresh(
 		// 读取 scope 用于事件携带,在锁内读取避免与 WithScope 写竞态。
 		evScope := s.scope
 		if s.generation == myGeneration && (s.baseCtx == nil || s.baseCtx.Err() == nil) {
+			if err == nil && result != nil && tokenrefresh.Revoked(result.Value) {
+				result, err = nil, ErrRefreshInvalidated
+			}
 			if err == nil && result != nil && !s.nowLocked().Before(result.ExpiresAt) {
 				result = nil
 				err = errors.NewCacheError(constants.InvalidExpiresAt, "credential refresh returned an expired result", nil)
 				details = snapshotBackoffDiagnostic(err)
 			}
 			if err == nil && result != nil {
-				s.cachedResult = result
-				s.successRevision++
-				s.retryAt = 0
+				result = s.storeSuccessLocked(result, call.prefetch)
+				s.retryAt, s.serverRetryAt = 0, 0
+				s.renewalFailure = false
 				s.rejectedRefresh = nil
 				s.lastRefreshFailure = time.Time{}
 				s.lastBackoffDetails = nil
@@ -879,13 +1031,14 @@ func (s *CachedResultSupplier[T]) commitRefresh(
 						}
 					}
 				}
+				s.retained = retainedInterval{}
 				s.lastRefreshFailure = s.nowLocked()
 				s.lastBackoffDetails = details
 				wasDegraded := s.consecutiveFailures > 0
-				if s.consecutiveFailures < 4 {
+				if s.consecutiveFailures < 5 {
 					s.consecutiveFailures++
 				}
-				s.retryAt = internalretry.NextRetryAt(uint32(s.consecutiveFailures), s.monotonicNow(), metadata, s.retryRandom(), s.retryRandom())
+				s.scheduleFailureLocked(metadata, throttled, call)
 				cf := s.consecutiveFailures
 				events = append(events, RefreshEvent{Kind: RefreshEventRefreshFailed, Err: err, ConsecutiveFailures: cf, Scope: evScope})
 				if !s.tokenPolicy && !wasDegraded {
@@ -932,7 +1085,10 @@ func (s *CachedResultSupplier[T]) Invalidate() {
 	s.rejectedRefresh = nil
 	s.ongoingRefresh = nil
 	s.generation++
-	s.retryAt = 0
+	s.successRevision = 0
+	s.retained = retainedInterval{}
+	s.retryAt, s.serverRetryAt = 0, 0
+	s.renewalFailure = false
 	s.lastRefreshFailure = time.Time{}
 	s.lastBackoffDetails = nil
 	s.consecutiveFailures = 0
@@ -1007,7 +1163,163 @@ func (s *CachedResultSupplier[T]) WithSafeBackoffDiagnostics() *CachedResultSupp
 	return s
 }
 
+// WithColdStartThrottlingRetry controls bounded singleflight short retries when
+// no unexpired cached credential exists and a refresh fails with THROTTLING.
+// Default is false; renewal while an unexpired credential exists always performs 0 retries.
+func (s *CachedResultSupplier[T]) WithColdStartThrottlingRetry(enabled bool) *CachedResultSupplier[T] {
+	s.mu.Lock()
+	s.coldStartThrottlingRetry = enabled
+	s.mu.Unlock()
+	return s
+}
+
+// WithRetrySleeper injects a custom sleep function for cold-start throttling retry tests.
+// Passing nil restores default context-aware timer sleeping.
+func (s *CachedResultSupplier[T]) WithRetrySleeper(sleeper func(context.Context, time.Duration) error) *CachedResultSupplier[T] {
+	s.mu.Lock()
+	s.retrySleeper = sleeper
+	s.mu.Unlock()
+	return s
+}
+
+var coldThrottleRetryBases = [3]time.Duration{
+	300 * time.Millisecond,
+	600 * time.Millisecond,
+	1100 * time.Millisecond,
+}
+
+const coldThrottleMaxTotalWait = 2000 * time.Millisecond
+
+func clampUnitSample(v float64) float64 {
+	if math.IsNaN(v) || v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+func sleepWithRefreshContext(ctx context.Context, delay time.Duration, sleeper func(context.Context, time.Duration) error) error {
+	if sleeper != nil {
+		return sleeper(ctx, delay)
+	}
+	if delay <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// The adapters forward the STS attempt context to the token provider. Keep
+// its local deadline separate from HTTP Retry-After and the original error,
+// including when the latter is sanitized or shared by concurrent waiters.
+type tokenCooldownKey struct{}
+
+type tokenCooldown struct {
+	until  time.Duration // effective deadline, including local cooldown
+	server time.Duration // original capped server deadline, independent of local cooldown
+}
+
+func (s *CachedResultSupplier[T]) refreshWithOptionalColdThrottlingRetry(
+	refreshCtx context.Context,
+	myGeneration uint64,
+	sts bool,
+	call *inflightCall[T],
+) (*RefreshResult[T], error) {
+	if !sts {
+		return s.safeRefresh(refreshCtx)
+	}
+	const softBudget = 3500 * time.Millisecond
+	start := s.monotonicNow()
+	deadline, bounded := refreshCtx.Deadline()
+	canRetry := func(delay time.Duration) bool {
+		return refreshCtx.Err() == nil && (!bounded || time.Until(deadline) > delay) && s.monotonicNow()-start+delay < softBudget
+	}
+	var totalSlept time.Duration
+	for attempt := 0; ; attempt++ {
+		var hint atomic.Value
+		result, err := s.safeRefresh(context.WithValue(refreshCtx, tokenCooldownKey{}, &hint))
+		call.tokenLimit, _ = hint.Load().(tokenCooldown)
+		if err == nil || call.renewal || attempt >= len(coldThrottleRetryBases) || refreshCtx.Err() != nil || !errors.IsThrottling(err) {
+			return result, err
+		}
+
+		s.mu.RLock()
+		aborted := s.generation != myGeneration ||
+			(s.baseCtx != nil && s.baseCtx.Err() != nil) ||
+			(s.cachedResult != nil && s.nowLocked().Before(s.cachedResult.ExpiresAt))
+		monoNow := s.monotonicNow()
+		u := s.retryRandom()
+		sleeper := s.retrySleeper
+		s.mu.RUnlock()
+		if aborted {
+			return result, err
+		}
+
+		remaining := coldThrottleMaxTotalWait - totalSlept
+		base := coldThrottleRetryBases[attempt]
+		half := base / 2
+		delay := half + time.Duration(math.Round(float64(base-half)*clampUnitSample(u)))
+		until := call.tokenLimit.until
+		if server, ok := retry.FromError(err).NotBefore(); call.tokenLimit.server == 0 && ok && server > until {
+			until = server
+		}
+		if until > monoNow && until-monoNow > delay {
+			delay = until - monoNow
+		}
+		if delay > remaining {
+			return result, err
+		}
+		if !canRetry(delay) {
+			return result, err
+		}
+		beforeSleep := s.monotonicNow()
+		if sleepErr := sleepWithRefreshContext(refreshCtx, delay, sleeper); sleepErr != nil {
+			return result, err
+		}
+		woke := s.monotonicNow()
+		if woke < call.tokenLimit.until {
+			// A custom sleeper returned early. Retrying here would only hit
+			// the same token cooldown, consuming an attempt without a request.
+			return result, err
+		}
+		slept := woke - beforeSleep
+		if slept < delay {
+			slept = delay
+		}
+		// Oversleep reduces the next backoff budget without cancelling this scheduled retry.
+		totalSlept += slept
+		s.mu.RLock()
+		invalidated := s.generation != myGeneration
+		s.mu.RUnlock()
+		if invalidated || !canRetry(0) {
+			return result, err
+		}
+	}
+}
+
 func (s *CachedResultSupplier[T]) tokenDelivery(result *RefreshResult[T], err error, fallback, includeCause bool) (*RefreshResult[T], error) {
+	if err == nil && result != nil {
+		s.mu.RLock()
+		if (s.baseCtx == nil || s.baseCtx.Err() == nil) && s.rejectedRefresh == nil && s.cachedResult != nil {
+			effective, effectiveFallback := result, fallback
+			if effective != s.cachedResult {
+				effective, effectiveFallback = s.cachedResult, false
+			}
+			if (s.degraded || (!effectiveFallback && s.consecutiveFailures == 0)) && s.nowLocked().Before(effective.ExpiresAt) && !tokenrefresh.Revoked(effective.Value) {
+				s.mu.RUnlock()
+				return effective, nil
+			}
+		}
+		s.mu.RUnlock()
+	}
 	var event *RefreshEvent
 	s.mu.Lock()
 	defer func() {
@@ -1035,6 +1347,9 @@ func (s *CachedResultSupplier[T]) tokenDelivery(result *RefreshResult[T], err er
 	if result != s.cachedResult {
 		result, fallback = s.cachedResult, false
 	}
+	if tokenrefresh.Revoked(result.Value) {
+		return nil, ErrRefreshInvalidated
+	}
 	if !s.nowLocked().Before(result.ExpiresAt) {
 		return nil, staleCredentialReturnedError(s.lastRefreshErrorLocked(), includeCause)
 	}
@@ -1060,7 +1375,15 @@ func (s *CachedResultSupplier[T]) getToken(ctx context.Context, includeCause boo
 	}
 	s.mu.RLock()
 	cached, mode, baseCtx := s.cachedResult, s.failureMode, s.baseCtx
+	if cached != nil && tokenrefresh.Revoked(cached.Value) {
+		cached = nil
+	}
 	gen, revision := s.generation, s.successRevision
+	retaining := s.retainingLocked()
+	inCooldownFastFallback := cached != nil &&
+		mode == enums.FailureModeLenient &&
+		s.rejectedRefresh == nil &&
+		s.inStaleBackoffLocked()
 	s.mu.RUnlock()
 	if baseCtx != nil && baseCtx.Err() != nil {
 		return nil, baseCtx.Err()
@@ -1070,7 +1393,13 @@ func (s *CachedResultSupplier[T]) getToken(ctx context.Context, includeCause boo
 		result, err := s.doRefreshFor(ctx, gen, revision, includeCause)
 		return s.tokenDelivery(result, err, false, includeCause)
 	}
+	if retaining && now.Before(cached.ExpiresAt) {
+		return s.tokenDelivery(cached, nil, false, includeCause)
+	}
 	if !now.Before(cached.StaleTime) {
+		if inCooldownFastFallback && now.Before(cached.ExpiresAt) {
+			return s.tokenDelivery(cached, nil, true, includeCause)
+		}
 		result, err := s.doRefreshFor(ctx, gen, revision, includeCause)
 		if err != nil && mode == enums.FailureModeLenient && ctx.Err() == nil && s.now().Before(cached.ExpiresAt) {
 			return s.tokenDelivery(cached, nil, true, includeCause)
